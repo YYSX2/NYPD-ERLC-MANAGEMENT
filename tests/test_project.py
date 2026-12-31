@@ -1,0 +1,80 @@
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class WebsiteProjectTests(unittest.TestCase):
+    def read(self, relative_path):
+        return (ROOT / relative_path).read_text(encoding="utf-8")
+
+    def test_static_entry_and_responsive_assets_are_wired(self):
+        page = self.read("index.html")
+        styles = self.read("styles.css")
+        self.assertIn('id="app"', page)
+        self.assertIn('src="./config.js"', page)
+        self.assertIn('src="./app.js"', page)
+        self.assertIn("NYPD Management", page)
+        self.assertIn('./assets/nypd-logo.png', page)
+        self.assertTrue((ROOT / "assets" / "nypd-logo.png").is_file())
+        self.assertIn("@media (max-width: 720px)", styles)
+        self.assertIn("@media (prefers-reduced-motion: reduce)", styles)
+
+    def test_setup_screen_renders_when_backend_config_is_missing(self):
+        app = self.read("app.js")
+        self.assertIn("app.innerHTML = renderAuth(state.authMessage);", app)
+        self.assertIn('if (!SUPABASE_CONFIGURED) {\n    render();', app)
+
+    def test_requested_branding_and_personnel_flows_are_present(self):
+        app = self.read("app.js")
+        styles = self.read("styles.css")
+        self.assertIn("Add Infraction", app)
+        self.assertIn("Add Commendation", app)
+        self.assertIn("Officer is below 85%", app)
+        self.assertIn("rank_catalog", app)
+        self.assertIn("Change Logs", app)
+        self.assertIn("table-name-title", app)
+        self.assertIn("PROPERTY OF NYPD", styles)
+        self.assertIn("To Serve and Protect", app)
+        self.assertIn("nypdmanagment.github", self.read("index.html"))
+        self.assertIn('data-theme="dark"', styles)
+
+    def test_browser_never_receives_privileged_key(self):
+        app = self.read("app.js")
+        config = self.read("config.js")
+        invitation = self.read("supabase/functions/manage-invites/index.ts")
+        self.assertNotIn("SERVICE_ROLE_KEY", app)
+        self.assertNotIn("SERVICE_ROLE_KEY", config)
+        self.assertIn("SUPABASE_SERVICE_ROLE_KEY", invitation)
+        self.assertIn("auth.admin.createUser", invitation)
+        self.assertIn('authorization.slice("Bearer ".length)', invitation)
+        self.assertIn("auth.getUser(accessToken)", invitation)
+
+    def test_database_enforces_roles_and_score_policy(self):
+        schema = self.read("supabase/schema.sql")
+        for table in ("profiles", "rank_catalog", "reason_catalog", "officers", "officer_adjustments", "change_logs"):
+            self.assertIn(f"alter table public.{table} enable row level security", schema)
+        self.assertIn("public.has_any_role(array['owner','shr','hr']", schema)
+        self.assertIn("public.has_any_role(array['owner','shr']", schema)
+        self.assertIn("greatest(0, least(100, score_percent + point_change))", schema)
+        self.assertIn("new.score_percent := 100", schema)
+
+    def test_no_demo_officer_seed_or_real_project_credentials(self):
+        config = self.read("config.js")
+        schema = self.read("supabase/schema.sql").lower()
+        self.assertIn("YOUR-PROJECT.supabase.co", config)
+        self.assertIn("YOUR_SUPABASE_ANON_OR_PUBLISHABLE_KEY", config)
+        self.assertNotIn("insert into public.officers", schema)
+        self.assertNotIn("service_role", config.lower())
+
+    def test_local_windows_path_is_not_in_public_site_files(self):
+        public_files = "\n".join(self.read(path) for path in (
+            "index.html", "styles.css", "app.js", "config.js", "README.md"
+        ))
+        self.assertNotIn("C:\\Users\\", public_files)
+        self.assertNotIn("yosef", public_files.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
