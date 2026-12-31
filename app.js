@@ -17,7 +17,6 @@ const ADMIN_ROLES = ["owner", "shr"];
 const ROLE_LABELS = { owner: "Owner", shr: "SHR", hr: "HR", officer: "Officer" };
 const state = {
   supabase: null,
-  otpClient: null,
   user: null,
   profile: null,
   authMessage: "",
@@ -482,7 +481,7 @@ async function sendInvite(form) {
     const { data: result, error } = await state.supabase.functions.invoke("manage-invites", { body: { action: "invite", email, role } });
     if (error) throw error;
     if (!result?.ok) throw new Error(result?.error || "The invitation was not sent.");
-    const { error: codeError } = await state.otpClient.auth.signInWithOtp({
+    const { error: codeError } = await state.supabase.auth.signInWithOtp({
       email,
       options: { shouldCreateUser: false }
     });
@@ -598,7 +597,7 @@ async function handleClick(event) {
   if (action === "resend-code") {
     const email = document.getElementById("verify-email")?.value.trim();
     if (!email) return toast("Enter the invited email address first.", "error");
-    const { error } = await state.otpClient.auth.signInWithOtp({ email, options: { shouldCreateUser: false } });
+    const { error } = await state.supabase.auth.signInWithOtp({ email, options: { shouldCreateUser: false } });
     if (error) return reportError(error, "Could not send a new verification code.");
     return toast("A new verification code was sent.");
   }
@@ -663,9 +662,6 @@ async function init() {
     state.supabase = createClient(CONFIG.url, CONFIG.anonKey, {
       auth: { autoRefreshToken: true, persistSession: true, detectSessionInUrl: true }
     });
-    state.otpClient = createClient(CONFIG.url, CONFIG.anonKey, {
-      auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false }
-    });
     document.addEventListener("click", handleClick);
     document.addEventListener("submit", async (event) => {
       if (event.target.id === "login-form") {
@@ -691,7 +687,7 @@ async function init() {
     const { data, error } = await state.supabase.auth.getSession();
     if (error) throw error;
     if (data.session?.user) await startAuthenticatedApp(data.session.user);
-    else renderAuth();
+    else render();
   } catch (error) {
     console.error("Supabase initialization failed:", error);
     state.authMessage = `Could not initialize Supabase. Check the project URL/key and network access. ${error.message || ""}`;
