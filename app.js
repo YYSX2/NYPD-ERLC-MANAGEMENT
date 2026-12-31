@@ -10,15 +10,19 @@ const VIEWS = {
   dashboard: { title: "Command overview", label: "Dashboard", glyph: "⌂" },
   officers: { title: "Officer directory", label: "Officers", glyph: "♙" },
   logs: { title: "Change logs", label: "Change Logs", glyph: "↻" },
+  profile: { title: "My profile", label: "My Profile", glyph: "●" },
   settings: { title: "Portal settings", label: "Settings", glyph: "⚙" }
 };
 const MANAGER_ROLES = ["owner", "shr", "hr"];
 const ADMIN_ROLES = ["owner", "shr"];
+const STAR_AWARD_ROLES = ["hr", "shr"];
 const ROLE_LABELS = { owner: "Owner", shr: "SHR", hr: "HR", officer: "Officer" };
 const state = {
   supabase: null,
   user: null,
   profile: null,
+  profileAvatarError: "",
+  profileSchemaReady: true,
   authMessage: "",
   view: "dashboard",
   officers: [],
@@ -38,6 +42,7 @@ const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => 
 const titleCase = (value) => String(value || "").replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 const isManager = () => MANAGER_ROLES.includes(state.profile?.role);
 const isAdmin = () => ADMIN_ROLES.includes(state.profile?.role);
+const canAwardStars = () => STAR_AWARD_ROLES.includes(state.profile?.role);
 const canInvite = () => isAdmin();
 const initials = (name) => String(name || "?").trim().split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toUpperCase();
 const scoreState = (score) => Number(score) < 85 ? "low" : Number(score) < 95 ? "medium" : "";
@@ -64,6 +69,9 @@ const reportError = (error, fallback = "The request could not be completed.") =>
   return message;
 };
 const selectedRole = (role) => state.profile?.role === role;
+const profileAvatar = (name, url, className = "avatar") => url
+  ? `<img class="${className} image-avatar" src="${escapeHtml(url)}" alt="${escapeHtml(name)} profile picture">`
+  : `<div class="${className}">${escapeHtml(initials(name))}</div>`;
 
 function appFrame() {
   const navigation = Object.entries(VIEWS)
@@ -89,7 +97,7 @@ function appFrame() {
         </div>
         <div class="topbar-actions">
           <button class="button icon" data-action="theme" aria-label="Toggle dark or light theme" title="Toggle theme">${document.documentElement.dataset.theme === "dark" ? "☼" : "☾"}</button>
-          <div class="user-chip"><div class="avatar">${escapeHtml(initials(profileName))}</div><div><div class="user-name">${escapeHtml(profileName)}</div><div class="user-role">${escapeHtml(ROLE_LABELS[state.profile?.role] || "Member")}</div></div></div>
+          <div class="user-chip">${profileAvatar(profileName, state.profile?.avatar_url)}<div><div class="user-name">${escapeHtml(profileName)}</div><div class="user-role">${escapeHtml(ROLE_LABELS[state.profile?.role] || "Member")}</div></div></div>
           <button class="button secondary small-button" data-action="signout">Sign out</button>
         </div>
       </header>
@@ -163,14 +171,15 @@ function officerRows(officers) {
   if (!officers.length) return `<tr><td colspan="6">${emptyState("No officers found", state.officers.length ? "Try a different search or status filter." : "Add an officer record to begin building your department roster.", "♙")}</td></tr>`;
   return officers.map((officer) => {
     const status = String(officer.status || "Active");
+    const stars = Number(officer.stars || 0);
     const badgeClass = status.toLowerCase() === "active" ? "green" : status.toLowerCase() === "on leave" ? "amber" : "";
     return `<tr>
-      <td><div class="table-name"><div class="mini-avatar">${escapeHtml(initials(officer.name))}</div><div class="table-name-copy"><div class="table-name-title"><button data-action="officer-detail" data-id="${escapeHtml(officer.id)}">${escapeHtml(officer.name)}</button>${scoreMarkup(officer.score_percent)}</div><small>${escapeHtml(officer.callsign || "No callsign")} · ${escapeHtml(officer.badge_number || "No badge")}</small></div></div></td>
+      <td><div class="table-name"><div class="mini-avatar">${escapeHtml(initials(officer.name))}</div><div class="table-name-copy"><div class="table-name-title"><button data-action="officer-detail" data-id="${escapeHtml(officer.id)}">${escapeHtml(officer.name)}</button>${scoreMarkup(officer.score_percent)}</div><small>${escapeHtml(officer.callsign || "No callsign")}</small></div></div></td>
       <td>${escapeHtml(officer.rank?.name || "Unranked")}</td>
       <td>${escapeHtml(officer.unit || "—")}</td>
       <td><span class="badge ${badgeClass}">${escapeHtml(status)}</span></td>
       <td>${"★".repeat(Math.min(5, Math.max(0, Number(officer.stars || 0)))) || "—"}</td>
-      <td><div class="row-actions"><button class="button secondary small-button" data-action="officer-detail" data-id="${escapeHtml(officer.id)}">View</button>${isManager() ? `<button class="button secondary small-button" data-action="officer-edit" data-id="${escapeHtml(officer.id)}">Edit</button>` : ""}</div></td>
+      <td><div class="row-actions"><button class="button secondary small-button" data-action="officer-detail" data-id="${escapeHtml(officer.id)}">View</button>${isManager() ? `<button class="button secondary small-button" data-action="officer-edit" data-id="${escapeHtml(officer.id)}">Edit</button><button class="button secondary small-button" data-action="adjustment" data-kind="infraction" data-id="${escapeHtml(officer.id)}">− Infraction</button><button class="button small-button" data-action="adjustment" data-kind="commendation" data-id="${escapeHtml(officer.id)}">＋ Commendation</button>${canAwardStars() ? `<button class="button secondary small-button" data-action="star-award" data-id="${escapeHtml(officer.id)}" ${stars >= 5 ? "disabled title=\"Maximum of five stars\"" : ""}>★ Award star</button>` : ""}` : ""}</div></td>
     </tr>`;
   }).join("");
 }
@@ -204,13 +213,13 @@ function filteredOfficers() {
   const query = state.search.trim().toLowerCase();
   return state.officers.filter((officer) => {
     const matchesStatus = state.statusFilter === "all" || String(officer.status || "").toLowerCase() === state.statusFilter;
-    const fields = [officer.name, officer.callsign, officer.badge_number, officer.rank?.name, officer.unit, officer.status].join(" ").toLowerCase();
+    const fields = [officer.name, officer.callsign, officer.rank?.name, officer.unit, officer.status].join(" ").toLowerCase();
     return matchesStatus && (!query || fields.includes(query));
   }).sort((a, b) => String(a.name).localeCompare(String(b.name)));
 }
 
 function renderOfficers() {
-  return `<div class="page-heading"><div><div class="eyebrow">Personnel records</div><h2>Officer directory</h2><p>Search and manage department personnel records.</p></div>${isManager() ? `<div class="heading-actions"><button class="button" data-action="officer-add">＋ Add officer</button></div>` : ""}</div>
+  return `<div class="page-heading"><div><div class="eyebrow">Personnel records</div><h2>Officer directory</h2><p>Choose an officer, then use Infraction or Commendation on their row to adjust points.</p></div><div class="heading-actions"><button class="button secondary" data-action="print-roster">▤ Print roster / Save as PDF</button>${isManager() ? `<button class="button" data-action="officer-add">＋ Add officer</button>` : ""}</div></div>
     <article class="card"><div class="toolbar">
       <div class="search"><span aria-hidden="true">⌕</span><input class="toolbar-control" id="officer-search" type="search" value="${escapeHtml(state.search)}" placeholder="Search name, callsign, badge, rank or unit" aria-label="Search officers"></div>
       <select class="toolbar-control" id="status-filter" aria-label="Filter by status"><option value="all" ${state.statusFilter === "all" ? "selected" : ""}>All statuses</option><option value="active" ${state.statusFilter === "active" ? "selected" : ""}>Active</option><option value="on leave" ${state.statusFilter === "on leave" ? "selected" : ""}>On leave</option><option value="inactive" ${state.statusFilter === "inactive" ? "selected" : ""}>Inactive</option></select>
@@ -221,7 +230,7 @@ function renderLogs() {
   if (!isManager()) return `<div class="access-denied">You do not have permission to view change logs.</div>`;
   return `<div class="page-heading"><div><div class="eyebrow">Accountability</div><h2>Change Logs</h2><p>Officer record changes, infraction deductions, and commendation points.</p></div></div>
     <article class="card"><div class="card-title-row"><div><h3>Activity history</h3><p>Most recent activity appears first.</p></div></div>
-      ${state.logs.length ? `<div class="list-stack">${state.logs.map((log) => `<div class="log-entry"><div class="log-icon">${log.action === "infraction" ? "−" : log.action === "commendation" ? "+" : "↻"}</div><div class="log-body"><strong>${escapeHtml(log.summary || titleCase(log.action))}</strong><p>${escapeHtml(log.officer?.name || "Department")} ${log.officer?.callsign ? `(${escapeHtml(log.officer.callsign)})` : ""} · by ${escapeHtml(log.actor?.display_name || "Staff")}</p><time>${escapeHtml(fmtDate(log.created_at, true))}</time></div></div>`).join("")}</div>` : emptyState("No change logs", "Activity will appear here when staff update officers or record point adjustments.", "↻")}
+      ${state.logs.length ? `<div class="list-stack">${state.logs.map((log) => `<div class="log-entry"><div class="log-icon">${log.action === "infraction" ? "−" : log.action === "commendation" ? "+" : log.action === "star_award" ? "★" : "↻"}</div><div class="log-body"><strong>${escapeHtml(log.summary || titleCase(log.action))}</strong><p>${escapeHtml(log.officer?.name || "Department")} ${log.officer?.callsign ? `(${escapeHtml(log.officer.callsign)})` : ""} · by ${escapeHtml(log.actor?.display_name || "Staff")}</p><time>${escapeHtml(fmtDate(log.created_at, true))}</time></div></div>`).join("")}</div>` : emptyState("No change logs", "Activity will appear here when staff update officers or record point adjustments.", "↻")}
     </article>`;
 }
 
@@ -230,7 +239,7 @@ function renderSettings() {
   const rankOptions = state.ranks.map((rank) => `<div class="catalog-item"><div><strong>${escapeHtml(rank.name)}</strong><small>Order ${escapeHtml(rank.sort_order ?? 0)}</small></div><button class="button secondary small-button" data-action="rank-delete" data-id="${escapeHtml(rank.id)}" aria-label="Remove ${escapeHtml(rank.name)}">Remove</button></div>`).join("");
   const infractionOptions = state.reasons.filter((reason) => reason.kind === "infraction").map((reason) => `<div class="catalog-item"><div><strong>${escapeHtml(reason.label)}</strong><small>−${escapeHtml(reason.points)} points</small></div><button class="button secondary small-button" data-action="reason-delete" data-id="${escapeHtml(reason.id)}">Remove</button></div>`).join("");
   const commendationOptions = state.reasons.filter((reason) => reason.kind === "commendation").map((reason) => `<div class="catalog-item"><div><strong>${escapeHtml(reason.label)}</strong><small>+${escapeHtml(reason.points)} points</small></div><button class="button secondary small-button" data-action="reason-delete" data-id="${escapeHtml(reason.id)}">Remove</button></div>`).join("");
-  return `<div class="page-heading"><div><div class="eyebrow">Administration</div><h2>Portal settings</h2><p>Configure the staff invitation flow, officer ranks, and point adjustment lists.</p></div></div>
+  return `<div class="page-heading"><div><div class="eyebrow">Administration</div><h2>Portal settings</h2><p>Configure the staff invitation flow, officer ranks, and point reason lists. To apply points, open Officers and choose an action beside that officer.</p></div></div>
     <div class="settings-grid">
       <article class="card settings-span"><div class="card-title-row"><div><h3>Invite a staff account</h3><p>Only Owner/SHR can initiate account creation; invitees verify email and set a password.</p></div></div>
         <form id="invite-form" class="form-inline"><div class="field"><label for="invite-email">Staff email</label><input id="invite-email" name="email" type="email" required placeholder="name@example.com"></div>
@@ -254,10 +263,38 @@ function renderSettings() {
     </div>`;
 }
 
+function renderProfile() {
+  const profile = state.profile;
+  const displayName = profile?.display_name || "";
+  return `<div class="page-heading"><div><div class="eyebrow">Account</div><h2>My profile</h2><p>Update the name and picture shown in the personnel portal.</p></div></div>
+    <div class="profile-grid">
+      <article class="card profile-card">
+        <div class="profile-preview">${profileAvatar(displayName, profile?.avatar_url, "profile-avatar")}<div><strong>${escapeHtml(displayName)}</strong><small>${escapeHtml(ROLE_LABELS[profile?.role] || "Member")}</small></div></div>
+        ${!state.profileSchemaReady ? '<div class="notice info">Profile editing needs the latest Supabase schema. An Owner must run <code>supabase/schema.sql</code>.</div>' : `
+        ${state.profileAvatarError ? `<div class="notice error">${escapeHtml(state.profileAvatarError)}</div>` : ""}
+        <form id="profile-form" class="form-stack">
+          <div class="field"><label for="profile-display-name">Display name</label><input id="profile-display-name" name="display_name" required maxlength="100" value="${escapeHtml(displayName)}" autocomplete="name"></div>
+          <button class="button" type="submit">Save display name</button>
+        </form>
+        `}
+      </article>
+      <article class="card profile-card">
+        <div class="card-title-row"><div><h3>Profile picture</h3><p>Choose a JPG, PNG, or WebP image up to 3 MB.</p></div></div>
+        ${state.profileSchemaReady ? `
+        <form id="avatar-form" class="form-stack">
+          <div class="field"><label for="profile-avatar-file">Upload a picture</label><input id="profile-avatar-file" name="avatar" type="file" accept="image/jpeg,image/png,image/webp" required><small>Your picture is stored privately and visible to signed-in portal users.</small></div>
+          <button class="button" type="submit">Change profile picture</button>
+        </form>
+        ` : '<div class="muted small">Unavailable until the Supabase schema is updated.</div>'}
+      </article>
+    </div>`;
+}
+
 function renderCurrentView() {
   switch (state.view) {
     case "officers": return renderOfficers();
     case "logs": return renderLogs();
+    case "profile": return renderProfile();
     case "settings": return renderSettings();
     default: return renderDashboard();
   }
@@ -278,8 +315,8 @@ function render() {
 async function fetchAppData() {
   const client = state.supabase;
   const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
-  const [profileResult, officersResult, ranksResult, reasonsResult, logsResult, adjustmentsResult, adjustmentCountResult] = await Promise.all([
-    client.from("profiles").select("user_id,display_name,role").eq("user_id", state.user.id).single(),
+  const [avatarProfileResult, officersResult, ranksResult, reasonsResult, logsResult, adjustmentsResult, adjustmentCountResult] = await Promise.all([
+    client.from("profiles").select("user_id,display_name,role,avatar_path").eq("user_id", state.user.id).single(),
     client.from("officers").select("*, rank:rank_catalog(id,name,sort_order)").order("name"),
     client.from("rank_catalog").select("id,name,sort_order").order("sort_order").order("name"),
     client.from("reason_catalog").select("id,kind,label,points").order("kind").order("label"),
@@ -287,10 +324,26 @@ async function fetchAppData() {
     client.from("officer_adjustments").select("id,officer_id,action_type,reason,points,created_at").order("created_at", { ascending: false }).limit(100),
     client.from("officer_adjustments").select("id", { count: "exact", head: true }).gte("created_at", weekAgo)
   ]);
+  let profileResult = avatarProfileResult;
+  state.profileSchemaReady = true;
+  if (profileResult.error && ["42703", "PGRST204"].includes(profileResult.error.code) && profileResult.error.message.includes("avatar_path")) {
+    profileResult = await client.from("profiles").select("user_id,display_name,role").eq("user_id", state.user.id).single();
+    state.profileSchemaReady = false;
+  }
   const requiredResults = [profileResult, officersResult, ranksResult, reasonsResult, logsResult, adjustmentsResult, adjustmentCountResult];
   const failure = requiredResults.find((result) => result.error);
   if (failure) throw failure.error;
-  state.profile = profileResult.data;
+  state.profile = { ...profileResult.data, avatar_url: "" };
+  state.profileAvatarError = "";
+  if (state.profile.avatar_path) {
+    try {
+      const { data, error } = await client.storage.from("profile-avatars").createSignedUrl(state.profile.avatar_path, 86400);
+      if (error) throw error;
+      state.profile.avatar_url = data.signedUrl;
+    } catch (error) {
+      state.profileAvatarError = `Profile picture could not be loaded. ${error.message || ""}`;
+    }
+  }
   state.officers = officersResult.data || [];
   state.ranks = ranksResult.data || [];
   state.reasons = reasonsResult.data || [];
@@ -339,7 +392,6 @@ function showDialog(title, subtitle, content, options = {}) {
   if (!root) return;
   root.innerHTML = `<div class="dialog-backdrop" data-action="backdrop"><section class="dialog ${options.wide ? "wide" : ""}" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
     <div class="dialog-head"><div><h2 id="dialog-title">${escapeHtml(title)}</h2><p>${escapeHtml(subtitle)}</p></div><button class="dialog-close" data-action="dialog-close" aria-label="Close dialog">×</button></div>${content}</section></div>`;
-  root.querySelector(".dialog")?.addEventListener("click", (event) => event.stopPropagation());
 }
 
 function closeDialog() {
@@ -353,11 +405,9 @@ function officerForm(officer = null) {
   showDialog(officer ? "Edit officer" : "Add officer", "Maintain a department personnel record.", `<form id="officer-form" class="form-grid">
     <div class="field"><label for="officer-name">Full name *</label><input id="officer-name" name="name" required maxlength="120" value="${escapeHtml(officer?.name)}" placeholder="Officer name"></div>
     <div class="field"><label for="officer-callsign">Callsign *</label><input id="officer-callsign" name="callsign" required maxlength="32" value="${escapeHtml(officer?.callsign)}" placeholder="e.g. 1-Adam-12"></div>
-    <div class="field"><label for="officer-badge">Badge number</label><input id="officer-badge" name="badge_number" maxlength="32" value="${escapeHtml(officer?.badge_number)}" placeholder="Badge number"></div>
     <div class="field"><label for="officer-rank">Rank</label><select id="officer-rank" name="rank_id"><option value="">Select a rank</option>${ranks}</select>${state.ranks.length ? "" : `<small>Add rank options in Settings first.</small>`}</div>
     <div class="field"><label for="officer-unit">Unit / division</label><input id="officer-unit" name="unit" maxlength="80" value="${escapeHtml(officer?.unit)}" placeholder="e.g. Patrol"></div>
     <div class="field"><label for="officer-status">Status</label><select id="officer-status" name="status">${["Active","On Leave","Inactive"].map((status) => `<option value="${status}" ${String(officer?.status || "Active") === status ? "selected" : ""}>${status}</option>`).join("")}</select></div>
-    <div class="field"><label for="officer-stars">Stars</label><input id="officer-stars" name="stars" type="number" min="0" max="5" value="${escapeHtml(officer?.stars ?? 0)}"></div>
     <div class="field full"><label for="officer-notes">Personnel notes</label><textarea id="officer-notes" name="notes" maxlength="2000" placeholder="Optional roleplay personnel notes">${escapeHtml(officer?.notes)}</textarea></div>
     <div class="dialog-actions full"><button type="button" class="button secondary" data-action="dialog-close">Cancel</button><button class="button" type="submit">${officer ? "Save changes" : "Add officer"}</button></div>
   </form>`, { wide: true });
@@ -368,15 +418,13 @@ function officerForm(officer = null) {
     const payload = {
       name: String(data.get("name") || "").trim(),
       callsign: String(data.get("callsign") || "").trim(),
-      badge_number: String(data.get("badge_number") || "").trim() || null,
       rank_id: String(data.get("rank_id") || "") || null,
       unit: String(data.get("unit") || "").trim() || null,
       status: String(data.get("status") || "Active"),
-      stars: Number(data.get("stars") || 0),
       notes: String(data.get("notes") || "").trim() || null
     };
-    if (!payload.name || !payload.callsign || !Number.isInteger(payload.stars) || payload.stars < 0 || payload.stars > 5) {
-      toast("Enter an officer name and callsign; stars must be between 0 and 5.", "error");
+    if (!payload.name || !payload.callsign) {
+      toast("Enter an officer name and callsign.", "error");
       return;
     }
     const submit = form.querySelector('button[type="submit"]');
@@ -406,11 +454,11 @@ function officerDetail(officerId) {
   const score = Number(officer.score_percent || 0);
   const adjustments = state.adjustments.filter((item) => item.officer_id === officer.id).slice(0, 6);
   const adjustmentHistory = adjustments.length ? `<div class="list-stack">${adjustments.map((item) => `<div class="list-row"><div class="list-main"><strong>${escapeHtml(item.reason || titleCase(item.action_type))}</strong><small>${escapeHtml(titleCase(item.action_type))} · ${escapeHtml(fmtDate(item.created_at))}</small></div><span class="badge ${item.action_type === "infraction" ? "red" : "green"}">${item.action_type === "infraction" ? "−" : "+"}${escapeHtml(item.points)}</span></div>`).join("")}</div>` : `<div class="muted small">No adjustments recorded.</div>`;
-  showDialog(officer.name, `${officer.callsign || "No callsign"} · ${officer.rank?.name || "Unranked"}`, `<div class="officer-card-header"><div class="officer-avatar">${escapeHtml(initials(officer.name))}</div><div><h3>${escapeHtml(officer.name)}</h3><p>${escapeHtml(officer.callsign || "No callsign")} · Badge ${escapeHtml(officer.badge_number || "—")}</p></div><span class="badge ${String(officer.status).toLowerCase() === "active" ? "green" : ""}">${escapeHtml(officer.status || "Active")}</span></div>
+  showDialog(officer.name, `${officer.callsign || "No callsign"} · ${officer.rank?.name || "Unranked"}`, `<div class="officer-card-header"><div class="officer-avatar">${escapeHtml(initials(officer.name))}</div><div><h3>${escapeHtml(officer.name)}</h3><p>${escapeHtml(officer.callsign || "No callsign")}</p></div><span class="badge ${String(officer.status).toLowerCase() === "active" ? "green" : ""}">${escapeHtml(officer.status || "Active")}</span></div>
     <div class="officer-score-card"><div><div class="eyebrow">Personnel score</div>${scoreMarkup(score, true)}<div class="small ${score < 85 ? "score low" : "muted"}">Officer is below 85%: <strong>${score < 85 ? "Yes" : "No"}</strong></div></div><div class="score-meter"><span class="${scoreState(score)}" style="width:${Math.max(0, Math.min(100, score))}%"></span></div></div>
     <div class="detail-grid">
       <div class="detail-item"><label>Rank</label><strong>${escapeHtml(officer.rank?.name || "Unranked")}</strong></div><div class="detail-item"><label>Unit / division</label><strong>${escapeHtml(officer.unit || "—")}</strong></div>
-      <div class="detail-item"><label>Stars</label><strong>${"★".repeat(Number(officer.stars || 0)) || "—"}</strong></div><div class="detail-item"><label>Record updated</label><strong>${escapeHtml(fmtDate(officer.updated_at, true))}</strong></div>
+      <div class="detail-item"><label>Stars awarded</label><strong>${"★".repeat(Number(officer.stars || 0)) || "—"}</strong>${canAwardStars() ? `<button class="button secondary small-button" data-action="star-award" data-id="${escapeHtml(officer.id)}" ${Number(officer.stars || 0) >= 5 ? "disabled title=\"Maximum of five stars\"" : ""}>★ Award star</button>` : `<small>Stars are awarded by HR or SHR.</small>`}</div><div class="detail-item"><label>Record updated</label><strong>${escapeHtml(fmtDate(officer.updated_at, true))}</strong></div>
       <div class="detail-item" style="grid-column:1/-1"><label>Personnel notes</label><strong>${escapeHtml(officer.notes || "No notes.")}</strong></div>
     </div>
     <div style="margin-top:20px"><div class="card-title-row"><div><h3>Infraction and commendation history</h3><p>Recent point adjustments</p></div>${isManager() ? `<div class="heading-actions"><button class="button secondary small-button" data-action="adjustment" data-kind="infraction" data-id="${escapeHtml(officer.id)}">Add Infraction</button><button class="button small-button" data-action="adjustment" data-kind="commendation" data-id="${escapeHtml(officer.id)}">Add Commendation</button></div>` : ""}</div>${adjustmentHistory}</div>
@@ -418,20 +466,21 @@ function officerDetail(officerId) {
   `, { wide: true });
 }
 
-function adjustmentForm(officerId, kind) {
+function adjustmentForm(officerId, kind, returnToDetail = false) {
   if (!isManager()) return;
   const officer = state.officers.find((item) => item.id === officerId);
   const reasons = state.reasons.filter((item) => item.kind === kind);
   if (!officer) return;
   if (!reasons.length) {
     closeDialog();
+    if (returnToDetail) officerDetail(officerId);
     toast(`No ${kind} reasons are configured. Ask an Owner or SHR to add them in Settings.`, "error");
     return;
   }
   showDialog(kind === "infraction" ? "Add Infraction" : "Add Commendation", `${officer.name} · ${officer.callsign || "No callsign"}`, `<form id="adjustment-form" class="form-stack">
     <div class="notice ${kind === "infraction" ? "error" : "success"}">${kind === "infraction" ? "Points will be removed from" : "Points will be added to"} this officer’s current score. Score changes are capped at 0–100%.</div>
     <div class="field"><label for="adjustment-reason">Select a ${kind} reason *</label><select id="adjustment-reason" name="reasonId" required><option value="">Choose a reason</option>${reasons.map((reason) => `<option value="${escapeHtml(reason.id)}">${escapeHtml(reason.label)} · ${kind === "infraction" ? "−" : "+"}${escapeHtml(reason.points)} points</option>`).join("")}</select></div>
-    <div class="dialog-actions"><button type="button" class="button secondary" data-action="officer-detail" data-id="${escapeHtml(officerId)}">Cancel</button><button class="button" type="submit">Record ${kind === "infraction" ? "infraction" : "commendation"}</button></div>
+    <div class="dialog-actions"><button type="button" class="button secondary" data-action="adjustment-cancel" data-id="${escapeHtml(officerId)}" data-return-detail="${returnToDetail}">Cancel</button><button class="button" type="submit">Record ${kind === "infraction" ? "infraction" : "commendation"}</button></div>
   </form>`);
   document.getElementById("adjustment-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -457,13 +506,39 @@ function adjustmentForm(officerId, kind) {
       } catch (error) {
         return reportError(error, "Adjustment saved, but the latest data could not be refreshed. Reload the page to see it.");
       }
-      officerDetail(officerId);
+      if (returnToDetail) officerDetail(officerId);
       toast(kind === "infraction" ? "Infraction recorded and score updated." : "Commendation recorded and score updated.");
     } catch (error) {
       submit.disabled = false;
       reportError(error, `Could not record the ${kind}.`);
     }
   });
+}
+
+async function awardStar(officerId, returnToDetail = false) {
+  if (!canAwardStars()) {
+    toast("Only HR or SHR can award stars.", "error");
+    return;
+  }
+  const officer = state.officers.find((item) => item.id === officerId);
+  if (!officer) return;
+  if (Number(officer.stars || 0) >= 5) {
+    toast("This officer already has the maximum of five stars.", "error");
+    return;
+  }
+  try {
+    const { error } = await state.supabase.rpc("award_officer_star", { p_officer_id: officerId });
+    if (error) throw error;
+    try {
+      await refreshData();
+    } catch (error) {
+      return reportError(error, "Star awarded, but the latest data could not be refreshed. Reload the page to see it.");
+    }
+    if (returnToDetail) officerDetail(officerId);
+    toast(`A star was awarded to ${officer.name}.`);
+  } catch (error) {
+    reportError(error, "Could not award a star.");
+  }
 }
 
 async function sendInvite(form) {
@@ -557,6 +632,10 @@ async function handleClick(event) {
     render();
     return;
   }
+  if (action === "print-roster") {
+    window.print();
+    return;
+  }
   if (action === "auth-tab") {
     document.querySelectorAll(".auth-switch [role=tab]").forEach((button) => button.setAttribute("aria-selected", String(button === target)));
     document.getElementById("signin-panel")?.classList.toggle("hidden", tab !== "signin");
@@ -583,7 +662,13 @@ async function handleClick(event) {
     closeDialog();
     return officerDetail(id);
   }
-  if (action === "adjustment") return adjustmentForm(id, kind);
+  if (action === "adjustment") return adjustmentForm(id, kind, Boolean(target.closest(".dialog")));
+  if (action === "adjustment-cancel") {
+    closeDialog();
+    if (target.dataset.returnDetail === "true") officerDetail(id);
+    return;
+  }
+  if (action === "star-award") return awardStar(id, Boolean(target.closest(".dialog")));
   if (action === "rank-delete") {
     const rank = state.ranks.find((item) => item.id === id);
     if (rank) return deleteCatalogEntry("rank_catalog", id, rank.name);
@@ -649,6 +734,67 @@ async function handleVerify(form) {
   }
 }
 
+async function handleProfileSave(form) {
+  const displayName = String(new FormData(form).get("display_name") || "").trim();
+  if (!displayName) return toast("Enter a display name.", "error");
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const { data, error } = await state.supabase.from("profiles")
+      .update({ display_name: displayName })
+      .eq("user_id", state.user.id)
+      .select("display_name")
+      .single();
+    if (error) throw error;
+    state.profile.display_name = data.display_name;
+    render();
+    toast("Display name updated.");
+  } catch (error) {
+    reportError(error, "Could not update your display name.");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function handleAvatarUpload(form) {
+  const file = new FormData(form).get("avatar");
+  if (!(file instanceof File) || !file.size) return toast("Choose an image first.", "error");
+  if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) return toast("Choose a JPG, PNG, or WebP image.", "error");
+  if (file.size > 3 * 1024 * 1024) return toast("The image must be 3 MB or smaller.", "error");
+
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const path = `${state.user.id}/avatar`;
+    const bucket = state.supabase.storage.from("profile-avatars");
+    const { error: uploadError } = await bucket.upload(path, file, {
+      cacheControl: "3600",
+      contentType: file.type,
+      upsert: true
+    });
+    if (uploadError) throw uploadError;
+    const { error: profileError } = await state.supabase.from("profiles")
+      .update({ avatar_path: path })
+      .eq("user_id", state.user.id);
+    if (profileError) throw profileError;
+    state.profile.avatar_path = path;
+    state.profileAvatarError = "";
+    try {
+      const { data, error } = await bucket.createSignedUrl(path, 86400);
+      if (error) throw error;
+      state.profile.avatar_url = data.signedUrl;
+    } catch (error) {
+      state.profileAvatarError = `Picture saved, but could not be previewed. ${error.message || ""}`;
+    }
+    render();
+    toast("Profile picture updated.");
+  } catch (error) {
+    reportError(error, "Could not update your profile picture.");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function init() {
   const savedTheme = localStorage.getItem("nyc-erlc-theme");
   if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme;
@@ -670,6 +816,12 @@ async function init() {
       } else if (event.target.id === "verify-form") {
         event.preventDefault();
         await handleVerify(event.target);
+      } else if (event.target.id === "profile-form") {
+        event.preventDefault();
+        await handleProfileSave(event.target);
+      } else if (event.target.id === "avatar-form") {
+        event.preventDefault();
+        await handleAvatarUpload(event.target);
       } else if (event.target.id === "invite-form") {
         event.preventDefault();
         await sendInvite(event.target);

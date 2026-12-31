@@ -12,9 +12,11 @@ create table if not exists public.profiles (
   user_id uuid primary key references auth.users(id) on delete cascade,
   display_name text not null,
   role public.app_role not null default 'officer',
+  avatar_path text,
   created_at timestamptz not null default now(),
   constraint profiles_display_name_length check (char_length(display_name) between 1 and 100)
 );
+alter table public.profiles add column if not exists avatar_path text;
 
 create table if not exists public.rank_catalog (
   id uuid primary key default gen_random_uuid(),
@@ -36,11 +38,20 @@ create table if not exists public.reason_catalog (
   constraint reason_catalog_label_unique unique (kind, label)
 );
 
+-- Editable starter choices; these are generic policy labels, not officer/demo data.
+insert into public.reason_catalog (kind, label, points) values
+  ('infraction', 'Minor policy violation', 5),
+  ('infraction', 'Unprofessional conduct', 10),
+  ('infraction', 'Serious policy violation', 20),
+  ('commendation', 'Good service', 5),
+  ('commendation', 'Excellent service', 10),
+  ('commendation', 'Exceptional service', 20)
+on conflict (kind, label) do nothing;
+
 create table if not exists public.officers (
   id uuid primary key default gen_random_uuid(),
   name text not null,
   callsign text not null,
-  badge_number text,
   rank_id uuid references public.rank_catalog(id) on delete set null,
   unit text,
   status text not null default 'Active' check (status in ('Active', 'On Leave', 'Inactive')),
@@ -53,15 +64,14 @@ create table if not exists public.officers (
   updated_at timestamptz not null default now(),
   constraint officer_name_length check (char_length(trim(name)) between 1 and 120),
   constraint officer_callsign_length check (char_length(trim(callsign)) between 1 and 32),
-  constraint officer_badge_length check (badge_number is null or char_length(trim(badge_number)) <= 32),
   constraint officer_unit_length check (unit is null or char_length(trim(unit)) <= 80),
   constraint officer_notes_length check (notes is null or char_length(notes) <= 2000)
 );
 
+drop index if exists public.officers_badge_unique_lower;
+alter table public.officers drop column if exists badge_number;
 create unique index if not exists officers_callsign_unique_lower
   on public.officers (lower(trim(callsign)));
-create unique index if not exists officers_badge_unique_lower
-  on public.officers (lower(trim(badge_number))) where badge_number is not null;
 create index if not exists officers_name_idx on public.officers (lower(name));
 create index if not exists officers_status_idx on public.officers (status);
 
@@ -90,6 +100,9 @@ create table if not exists public.change_logs (
 );
 create index if not exists change_logs_created_at_idx on public.change_logs (created_at desc);
 create index if not exists change_logs_officer_idx on public.change_logs (officer_id, created_at desc);
+update public.change_logs
+set details = details - 'badge_number'
+where details ? 'badge_number';
 
 create or replace function public.has_any_role(required_roles public.app_role[])
 returns boolean
@@ -106,6 +119,34 @@ as $$
   );
 $$;
 
+create or replace function public.award_officer_star(p_officer_id uuid)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  awarded_stars integer;
+begin
+  if not public.has_any_role(array['hr','shr']::public.app_role[]) then
+    raise exception 'Only HR or SHR can award stars.';
+  end if;
+
+  update public.officers
+  set stars = stars + 1
+  where id = p_officer_id and stars < 5
+  returning stars into awarded_stars;
+
+  if not found then
+    if exists (select 1 from public.officers where id = p_officer_id) then
+      raise exception 'This officer already has the maximum of five stars.';
+    end if;
+    raise exception 'Officer record not found.';
+  end if;
+  return awarded_stars;
+end;
+$$;
+
 create or replace function public.set_officer_metadata()
 returns trigger
 language plpgsql
@@ -116,6 +157,9 @@ begin
   if tg_op = 'INSERT' then
     new.created_by := coalesce(new.created_by, auth.uid());
     new.score_percent := 100;
+  elsif new.stars is distinct from old.stars
+      and not public.has_any_role(array['hr','shr']::public.app_role[]) then
+    raise exception 'Only HR or SHR can award stars.';
   end if;
   new.updated_by := auth.uid();
   new.updated_at := now();
@@ -132,15 +176,16 @@ as $$
 declare
   changed_fields jsonb;
   change_summary text;
+  change_action text;
 begin
   if tg_op = 'INSERT' then
     change_summary := 'Officer added';
     changed_fields := jsonb_build_object('name', new.name, 'callsign', new.callsign, 'status', new.status);
+    change_action := 'insert';
   else
     changed_fields := jsonb_strip_nulls(jsonb_build_object(
       'name', case when old.name is distinct from new.name then jsonb_build_object('before', old.name, 'after', new.name) end,
       'callsign', case when old.callsign is distinct from new.callsign then jsonb_build_object('before', old.callsign, 'after', new.callsign) end,
-      'badge_number', case when old.badge_number is distinct from new.badge_number then jsonb_build_object('before', old.badge_number, 'after', new.badge_number) end,
       'rank_id', case when old.rank_id is distinct from new.rank_id then jsonb_build_object('before', old.rank_id, 'after', new.rank_id) end,
       'unit', case when old.unit is distinct from new.unit then jsonb_build_object('before', old.unit, 'after', new.unit) end,
       'status', case when old.status is distinct from new.status then jsonb_build_object('before', old.status, 'after', new.status) end,
@@ -150,10 +195,16 @@ begin
     if changed_fields = '{}'::jsonb then
       return new;
     end if;
-    change_summary := 'Officer record updated';
+    change_action := 'update';
+    if changed_fields ? 'stars' and changed_fields - 'stars' = '{}'::jsonb then
+      change_summary := 'Star awarded';
+      change_action := 'star_award';
+    else
+      change_summary := 'Officer record updated';
+    end if;
   end if;
   insert into public.change_logs (officer_id, actor_id, action, summary, details)
-  values (new.id, auth.uid(), lower(tg_op), change_summary, changed_fields);
+  values (new.id, auth.uid(), change_action, change_summary, changed_fields);
   return new;
 end;
 $$;
@@ -226,6 +277,11 @@ drop policy if exists "profiles_select_self_or_admin" on public.profiles;
 create policy "profiles_select_self_or_admin" on public.profiles
 for select to authenticated
 using (user_id = (select auth.uid()) or public.has_any_role(array['owner','shr','hr']::public.app_role[]));
+drop policy if exists "profiles_update_self" on public.profiles;
+create policy "profiles_update_self" on public.profiles
+for update to authenticated
+using (user_id = (select auth.uid()))
+with check (user_id = (select auth.uid()));
 
 drop policy if exists "ranks_read_authenticated" on public.rank_catalog;
 create policy "ranks_read_authenticated" on public.rank_catalog
@@ -276,14 +332,17 @@ using (public.has_any_role(array['owner','shr','hr']::public.app_role[]));
 -- Public website clients cannot assign their own account roles or scores.
 revoke all on public.profiles from anon, authenticated;
 grant select on public.profiles to authenticated;
+grant update (display_name, avatar_path) on public.profiles to authenticated;
 revoke all on public.rank_catalog from anon, authenticated;
 grant select, insert, update, delete on public.rank_catalog to authenticated;
 revoke all on public.reason_catalog from anon, authenticated;
 grant select, insert, update, delete on public.reason_catalog to authenticated;
 revoke all on public.officers from anon, authenticated;
 grant select on public.officers to authenticated;
-grant insert (name, callsign, badge_number, rank_id, unit, status, stars, notes) on public.officers to authenticated;
-grant update (name, callsign, badge_number, rank_id, unit, status, stars, notes) on public.officers to authenticated;
+revoke insert (stars) on public.officers from anon, authenticated;
+revoke update (stars) on public.officers from anon, authenticated;
+grant insert (name, callsign, rank_id, unit, status, notes) on public.officers to authenticated;
+grant update (name, callsign, rank_id, unit, status, notes) on public.officers to authenticated;
 revoke all on public.officer_adjustments from anon, authenticated;
 grant select on public.officer_adjustments to authenticated;
 grant insert (officer_id, action_type, reason_id) on public.officer_adjustments to authenticated;
@@ -292,6 +351,40 @@ grant select on public.change_logs to authenticated;
 
 revoke all on function public.has_any_role(public.app_role[]) from public, anon;
 grant execute on function public.has_any_role(public.app_role[]) to authenticated;
+revoke all on function public.award_officer_star(uuid) from public, anon;
+grant execute on function public.award_officer_star(uuid) to authenticated;
 revoke all on function public.set_officer_metadata() from public, anon, authenticated;
 revoke all on function public.log_officer_change() from public, anon, authenticated;
 revoke all on function public.apply_officer_adjustment() from public, anon, authenticated;
+
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('profile-avatars', 'profile-avatars', false, 3145728, array['image/jpeg','image/png','image/webp'])
+on conflict (id) do update
+set public = excluded.public,
+    file_size_limit = excluded.file_size_limit,
+    allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "profile_avatars_read_authenticated" on storage.objects;
+create policy "profile_avatars_read_authenticated" on storage.objects
+for select to authenticated
+using (bucket_id = 'profile-avatars');
+
+drop policy if exists "profile_avatars_insert_own" on storage.objects;
+create policy "profile_avatars_insert_own" on storage.objects
+for insert to authenticated
+with check (
+  bucket_id = 'profile-avatars'
+  and (storage.foldername(name))[1] = (select auth.uid())::text
+);
+
+drop policy if exists "profile_avatars_update_own" on storage.objects;
+create policy "profile_avatars_update_own" on storage.objects
+for update to authenticated
+using (
+  bucket_id = 'profile-avatars'
+  and (storage.foldername(name))[1] = (select auth.uid())::text
+)
+with check (
+  bucket_id = 'profile-avatars'
+  and (storage.foldername(name))[1] = (select auth.uid())::text
+);
