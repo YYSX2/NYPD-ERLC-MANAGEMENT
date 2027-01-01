@@ -23,6 +23,9 @@ const state = {
   profile: null,
   profileAvatarError: "",
   profileSchemaReady: true,
+  siteStatus: { paused: false, reason: "" },
+  siteStatusAvailable: true,
+  siteAccessBlocked: false,
   authMessage: "",
   view: "dashboard",
   officers: [],
@@ -104,7 +107,7 @@ function appFrame() {
           <button class="button secondary small-button" data-action="signout">Sign out</button>
         </div>
       </header>
-      <section class="content" id="view-root">${renderCurrentView()}</section>
+      <section class="content" id="view-root">${renderBetaNotice()}${renderPauseNotice()}${renderCurrentView()}</section>
     </main>
     <div id="overlay-root"></div><div class="toast-stack" aria-live="polite"></div>
   </div>`;
@@ -117,13 +120,14 @@ function renderAuth(message = "") {
   return `<div class="auth-layout">
     <section class="auth-brand">
       <div class="brand-lockup"><div class="brand-logo-box"><img class="brand-logo-image" src="./assets/nypd-logo.png" alt="NYPD logo"></div><div><div class="brand-name">NYPD MANAGEMENT</div><div class="brand-subtitle">Personnel Services • ERLC</div></div></div>
-      <div class="auth-hero"><div class="eyebrow" style="color:#c7dfef">Secure staff portal</div><h1>Service, integrity, and accountability.</h1><p>A private personnel workspace for your New York City roleplay department.</p></div>
+      <div class="auth-hero"><div class="eyebrow" style="color:#c7dfef">Secure staff portal</div><h1>Welcome!</h1><p>Please note that the website is still in beta meaning there are still some bugs, If you find any bugs please contact the owner.</p></div>
       <div class="auth-brand-foot">To Serve and Protect · Authorized department personnel only</div>
     </section>
     <section class="auth-panel">
       <div class="auth-card">
         <div class="brand-lockup"><div class="brand-logo-box"><img class="brand-logo-image" src="./assets/nypd-logo.png" alt="NYPD logo"></div><div><div class="brand-name">NYPD MANAGEMENT</div><div class="brand-subtitle">Personnel Services</div></div></div>
         ${configuredNotice}
+        ${renderPauseNotice()}
         <div id="auth-message" class="${message ? "notice error" : "hidden"}" role="status">${escapeHtml(message)}</div>
         <div class="auth-switch" role="tablist" aria-label="Account access">
           <button type="button" role="tab" aria-selected="true" data-action="auth-tab" data-tab="signin">Sign in</button>
@@ -154,6 +158,19 @@ function renderAuth(message = "") {
       </div>
     </section>
   </div>`;
+}
+
+function renderBetaNotice() {
+  return `<article class="notice beta-notice"><strong>Welcome!</strong><br>Please note that the website is still in beta meaning there are still some bugs, If you find any bugs please contact the owner.</article>`;
+}
+
+function renderPauseNotice() {
+  if (!state.siteStatus.paused) return "";
+  return `<article class="notice pause-notice"><strong>Website is paused</strong><br>${escapeHtml(state.siteStatus.reason || "The owner or SHR has temporarily paused access.")}</article>`;
+}
+
+function renderPauseBlocked() {
+  return `<main class="pause-screen"><div class="auth-card pause-card">${renderPauseNotice()}<p>Only Owners and SHRs can access the website while it is paused.</p><button class="button secondary" data-action="signout">Sign out</button></div></main>`;
 }
 
 function scoreMarkup(score, large = false) {
@@ -297,6 +314,12 @@ function renderSettings() {
   const commendationOptions = state.reasons.filter((reason) => reason.kind === "commendation").map((reason) => `<div class="catalog-item"><div><strong>${escapeHtml(reason.label)}</strong><small>+${escapeHtml(reason.points)} points</small></div><button class="button secondary small-button" data-action="reason-delete" data-id="${escapeHtml(reason.id)}">Remove</button></div>`).join("");
   return `<div class="page-heading"><div><div class="eyebrow">Administration</div><h2>Portal settings</h2><p>Configure the staff invitation flow, officer ranks, and point reason lists. To apply points, open Officers and choose an action beside that officer.</p></div></div>
     <div class="settings-grid">
+      <article class="card settings-span"><div class="card-title-row"><div><h3>Website access</h3><p>Pause access for everyone except Owners and SHRs.</p></div><span class="badge ${state.siteStatusAvailable ? state.siteStatus.paused ? "amber" : "green" : ""}">${state.siteStatusAvailable ? state.siteStatus.paused ? "Paused" : "Online" : "Setup required"}</span></div>
+        ${!state.siteStatusAvailable ? `<div class="notice info">Run the latest <code>supabase/schema.sql</code> to enable secure website pause controls.</div>` : `
+        ${state.siteStatus.paused ? `<div class="notice pause-notice"><strong>Website is paused</strong><br>${escapeHtml(state.siteStatus.reason)}</div><button class="button" data-action="site-resume">Resume website</button>` : `
+        <form id="site-pause-form" class="form-stack"><div class="field"><label for="site-pause-reason">Reason shown while paused *</label><textarea id="site-pause-reason" name="reason" required maxlength="500" placeholder="Explain why access is temporarily paused"></textarea></div><button class="button danger" type="submit">Pause website</button></form>`}
+        `}
+      </article>
       <article class="card settings-span"><div class="card-title-row"><div><h3>Invite a staff account</h3><p>Only Owner/SHR can initiate account creation; invitees verify email and set a password.</p></div></div>
         <form id="invite-form" class="form-inline"><div class="field"><label for="invite-email">Staff email</label><input id="invite-email" name="email" type="email" required placeholder="name@example.com"></div>
           <div class="field"><label for="invite-role">Role</label><select id="invite-role" name="role"><option value="officer">Officer</option><option value="hr">HR</option>${selectedRole("owner") ? '<option value="shr">SHR</option><option value="owner">Owner</option>' : ""}</select></div>
@@ -358,6 +381,10 @@ function renderCurrentView() {
 
 function render() {
   const app = document.getElementById("app");
+  if (state.user && state.siteAccessBlocked) {
+    app.innerHTML = renderPauseBlocked();
+    return;
+  }
   if (!state.user || !state.profile) {
     app.innerHTML = renderAuth(state.authMessage);
     return;
@@ -371,6 +398,24 @@ function render() {
 
 async function fetchAppData() {
   const client = state.supabase;
+  const siteStatusResult = await client.rpc("get_site_status");
+  if (siteStatusResult.error) {
+    const missingPauseSchema = ["PGRST202", "42883"].includes(siteStatusResult.error.code);
+    if (!missingPauseSchema) throw siteStatusResult.error;
+    state.siteStatus = { paused: false, reason: "" };
+    state.siteStatusAvailable = false;
+    state.siteAccessBlocked = false;
+  } else {
+    state.siteStatusAvailable = true;
+    const siteStatus = Array.isArray(siteStatusResult.data) ? siteStatusResult.data[0] : siteStatusResult.data;
+    state.siteStatus = { paused: Boolean(siteStatus?.paused), reason: siteStatus?.reason || "" };
+    state.siteAccessBlocked = state.siteStatus.paused && !siteStatus?.access_allowed;
+    if (state.siteAccessBlocked) {
+      state.profile = null;
+      render();
+      return;
+    }
+  }
   const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
   let profileResult = await client.from("profiles").select("user_id,display_name,role,avatar_path,officer_id").eq("user_id", state.user.id).single();
   state.profileSchemaReady = true;
@@ -448,6 +493,34 @@ async function refreshData() {
   await fetchAppData();
 }
 
+async function syncSiteStatus() {
+  if (!state.supabase || !state.siteStatusAvailable) return;
+  const { data, error } = await state.supabase.rpc("get_site_status");
+  if (error) {
+    console.error("Could not refresh website access status:", error);
+    return;
+  }
+  const status = Array.isArray(data) ? data[0] : data;
+  const nextStatus = { paused: Boolean(status?.paused), reason: status?.reason || "" };
+  const blocked = nextStatus.paused && !status?.access_allowed;
+  const changed = nextStatus.paused !== state.siteStatus.paused
+    || nextStatus.reason !== state.siteStatus.reason
+    || blocked !== state.siteAccessBlocked;
+  state.siteStatus = nextStatus;
+  state.siteAccessBlocked = blocked;
+  if (!changed) return;
+  if (blocked) {
+    state.profile = null;
+    render();
+  } else if (state.user && !state.profile) {
+    await fetchAppData();
+  } else if (state.user) {
+    render();
+  } else {
+    render();
+  }
+}
+
 function bindViewEvents() {
   const search = document.getElementById("officer-search");
   const filter = document.getElementById("status-filter");
@@ -479,7 +552,7 @@ function officerForm(officer = null) {
   if (!isManager()) return;
   const ranks = state.ranks.map((rank) => `<option value="${escapeHtml(rank.id)}" ${officer?.rank_id === rank.id ? "selected" : ""}>${escapeHtml(rank.name)}</option>`).join("");
   const linkedProfile = state.staffProfiles.find((profile) => profile.officer_id === officer?.id);
-  const profileOptions = state.staffProfiles.filter((profile) => !profile.officer_id || profile.officer_id === officer?.id)
+  const profileOptions = state.staffProfiles.filter((profile) => profile.role === "officer" && (!profile.officer_id || profile.officer_id === officer?.id))
     .map((profile) => `<option value="${escapeHtml(profile.user_id)}" ${linkedProfile?.user_id === profile.user_id ? "selected" : ""}>${escapeHtml(profile.display_name)} · ${escapeHtml(ROLE_LABELS[profile.role] || "Member")}</option>`).join("");
   showDialog(officer ? "Edit officer" : "Add officer", "Maintain a department personnel record.", `<form id="officer-form" class="form-grid">
     <div class="field"><label for="officer-name">Full name *</label><input id="officer-name" name="name" required maxlength="120" value="${escapeHtml(officer?.name)}" placeholder="Officer name"></div>
@@ -766,6 +839,7 @@ async function handleClick(event) {
   }
   if (action === "star-award") return awardStar(id, Boolean(target.closest(".dialog")));
   if (action === "commendation-review") return reviewCommendationRequest(id, status);
+  if (action === "site-resume") return setWebsitePause(false);
   if (action === "rank-delete") {
     const rank = state.ranks.find((item) => item.id === id);
     if (rank) return deleteCatalogEntry("rank_catalog", id, rank.name);
@@ -963,6 +1037,33 @@ async function reviewCommendationRequest(requestId, status) {
   }
 }
 
+async function setWebsitePause(paused, form = null) {
+  if (!isAdmin()) return toast("Only the Owner or an SHR can change website access.", "error");
+  const reason = paused ? String(new FormData(form).get("reason") || "").trim() : null;
+  if (paused && !reason) return toast("Enter a reason before pausing the website.", "error");
+  const confirmation = paused
+    ? "Pause the website for everyone except Owners and SHRs?"
+    : "Resume the website for everyone?";
+  if (!window.confirm(confirmation)) return;
+  const button = paused
+    ? form.querySelector('button[type="submit"]')
+    : document.querySelector('[data-action="site-resume"]');
+  if (button) button.disabled = true;
+  try {
+    const { error } = await state.supabase.rpc("set_website_pause", {
+      p_paused: paused,
+      p_reason: reason
+    });
+    if (error) throw error;
+    state.siteStatus = { paused, reason: paused ? reason : "" };
+    render();
+    toast(paused ? "Website paused. Owners and SHRs still have access." : "Website resumed.");
+  } catch (error) {
+    if (button) button.disabled = false;
+    reportError(error, "Could not update website access.");
+  }
+}
+
 async function init() {
   const savedTheme = localStorage.getItem("nyc-erlc-theme");
   if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme;
@@ -976,6 +1077,22 @@ async function init() {
     state.supabase = createClient(CONFIG.url, CONFIG.anonKey, {
       auth: { autoRefreshToken: true, persistSession: true, detectSessionInUrl: true }
     });
+    const { data: statusData, error: statusError } = await state.supabase.rpc("get_site_status");
+    if (!statusError) {
+      state.siteStatusAvailable = true;
+      const status = Array.isArray(statusData) ? statusData[0] : statusData;
+      state.siteStatus = { paused: Boolean(status?.paused), reason: status?.reason || "" };
+    } else if (["PGRST202", "42883"].includes(statusError.code)) {
+      state.siteStatusAvailable = false;
+    } else {
+      throw statusError;
+    }
+    if (state.siteStatusAvailable) {
+      window.setInterval(syncSiteStatus, 15000);
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") syncSiteStatus();
+      });
+    }
     document.addEventListener("click", handleClick);
     document.addEventListener("change", handleQuotaChange);
     document.addEventListener("submit", async (event) => {
@@ -994,6 +1111,9 @@ async function init() {
       } else if (event.target.id === "commendation-request-form") {
         event.preventDefault();
         await submitCommendationRequest(event.target);
+      } else if (event.target.id === "site-pause-form") {
+        event.preventDefault();
+        await setWebsitePause(true, event.target);
       } else if (event.target.id === "invite-form") {
         event.preventDefault();
         await sendInvite(event.target);

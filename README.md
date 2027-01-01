@@ -10,6 +10,7 @@ A responsive static website for managing an ERLC New York City police roleplay d
 - Every staff member can edit their display name and upload a private JPG, PNG, or WebP profile picture (up to 3 MB) from **My Profile**. Pictures are available to signed-in portal users.
 - Officer accounts see a private dashboard with their username, rank, score percentage, infraction history, commendation requests, and a self-reported **Met quota ?** checkbox. HR/SHR/Owner link an officer's sign-in account from the officer edit form.
 - Officers can request a commendation from a configured reason. HR/SHR/Owner can approve or decline requests; approval applies the configured commendation points and records the action.
+- The welcome screen displays the beta notice. Owners and SHRs can pause/resume access from **Settings → Website access** and set a reason; while paused, signed-in users other than Owners/SHRs see only the pause notice. Database restrictive RLS policies enforce the same pause on app data.
 - **Print roster / Save as PDF** on the Officers page opens the browser print dialog. Choose **Save as PDF** to export the currently filtered officer list.
 - Officer rows have direct Infraction and Commendation actions. The schema adds editable generic starter reason lists (not officer/demo records); Owner/SHR can remove or replace reasons and set point values. Scores start at 100%, are capped at 0–100%, and only scores strictly below 85% are flagged.
 - Change Logs, Owner/SHR-managed ranks and adjustment lists, and Owner/SHR account invitations.
@@ -82,6 +83,7 @@ python -m unittest discover -s tests -v
 ## Security notes
 
 - RLS protects all app tables. Officers and adjustment history are readable by managers and each officer only for their own linked record; officer changes and point adjustments are writable by Owner/SHR/HR; officers can update only their own quota flag and submit commendation requests; only HR/SHR can award stars; change logs are readable by management roles.
+- Website pause state and reason are managed by a role-checked database function. Restrictive row policies deny authenticated access to app tables and profile images during a pause unless the account role is Owner or SHR; changing the interface alone cannot bypass the pause.
 - Account roles and officer scores cannot be assigned directly by browser clients. Profiles are provisioned by the Edge Function or the one-time dashboard bootstrap; score changes are applied by a database trigger from configured adjustment reasons.
 - The initial Owner's profile role is trusted setup performed in the Supabase SQL Editor. Never expose service-role credentials.
 - There are no real people, officer profiles, credentials, or live secrets in the supplied project files.

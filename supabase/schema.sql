@@ -18,6 +18,18 @@ create table if not exists public.profiles (
 );
 alter table public.profiles add column if not exists avatar_path text;
 
+create table if not exists public.site_control (
+  id boolean primary key default true check (id),
+  paused boolean not null default false,
+  pause_reason text,
+  updated_by uuid references public.profiles(user_id) on delete set null,
+  updated_at timestamptz not null default now(),
+  constraint site_pause_reason_length check (pause_reason is null or char_length(trim(pause_reason)) <= 500)
+);
+insert into public.site_control (id, paused, pause_reason)
+values (true, false, null)
+on conflict (id) do nothing;
+
 create table if not exists public.rank_catalog (
   id uuid primary key default gen_random_uuid(),
   name text not null unique,
@@ -141,6 +153,65 @@ as $$
   );
 $$;
 
+create or replace function public.site_access_allowed()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select
+    not coalesce((select sc.paused from public.site_control sc where sc.id), false)
+    or public.has_any_role(array['owner','shr']::public.app_role[]);
+$$;
+
+create or replace function public.get_site_status()
+returns table(paused boolean, reason text, access_allowed boolean)
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select
+    coalesce(sc.paused, false),
+    coalesce(sc.pause_reason, ''),
+    not coalesce(sc.paused, false)
+      or public.has_any_role(array['owner','shr']::public.app_role[])
+  from (select true as id) singleton
+  left join public.site_control sc on sc.id = singleton.id;
+$$;
+
+create or replace function public.set_website_pause(p_paused boolean, p_reason text default null)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  clean_reason text := nullif(trim(p_reason), '');
+begin
+  if not public.has_any_role(array['owner','shr']::public.app_role[]) then
+    raise exception 'Only the Owner or an SHR can pause or resume the website.';
+  end if;
+  if p_paused and clean_reason is null then
+    raise exception 'Enter a reason before pausing the website.';
+  end if;
+  if clean_reason is not null and char_length(clean_reason) > 500 then
+    raise exception 'The pause reason must be 500 characters or fewer.';
+  end if;
+
+  update public.site_control
+    set paused = p_paused,
+        pause_reason = case when p_paused then clean_reason else null end,
+        updated_by = auth.uid(),
+        updated_at = now()
+    where id = true;
+  if not found then
+    raise exception 'Website control settings are not initialized. Rerun supabase/schema.sql.';
+  end if;
+end;
+$$;
+
 create or replace function public.award_officer_star(p_officer_id uuid)
 returns integer
 language plpgsql
@@ -251,6 +322,12 @@ begin
   end if;
   if not exists (select 1 from public.profiles where user_id = p_user_id) then
     raise exception 'Portal account not found.';
+  end if;
+  if not exists (
+    select 1 from public.profiles
+    where user_id = p_user_id and role = 'officer'
+  ) then
+    raise exception 'Only an Officer account can be linked to an officer record.';
   end if;
   update public.profiles set officer_id = null
     where officer_id = p_officer_id or user_id = p_user_id;
@@ -365,6 +442,7 @@ before insert on public.officer_adjustments
 for each row execute function public.apply_officer_adjustment();
 
 alter table public.profiles enable row level security;
+alter table public.site_control enable row level security;
 alter table public.rank_catalog enable row level security;
 alter table public.reason_catalog enable row level security;
 alter table public.officers enable row level security;
@@ -381,6 +459,55 @@ create policy "profiles_update_self" on public.profiles
 for update to authenticated
 using (user_id = (select auth.uid()))
 with check (user_id = (select auth.uid()));
+
+drop policy if exists "site_control_manage_owner_shr" on public.site_control;
+create policy "site_control_manage_owner_shr" on public.site_control
+for select to authenticated
+using (public.has_any_role(array['owner','shr']::public.app_role[]));
+revoke all on public.site_control from anon, authenticated;
+grant select on public.site_control to authenticated;
+
+drop policy if exists "site_pause_guard" on public.profiles;
+create policy "site_pause_guard" on public.profiles
+as restrictive for all to authenticated
+using (public.site_access_allowed())
+with check (public.site_access_allowed());
+
+drop policy if exists "site_pause_guard" on public.officers;
+create policy "site_pause_guard" on public.officers
+as restrictive for all to authenticated
+using (public.site_access_allowed())
+with check (public.site_access_allowed());
+
+drop policy if exists "site_pause_guard" on public.rank_catalog;
+create policy "site_pause_guard" on public.rank_catalog
+as restrictive for all to authenticated
+using (public.site_access_allowed())
+with check (public.site_access_allowed());
+
+drop policy if exists "site_pause_guard" on public.reason_catalog;
+create policy "site_pause_guard" on public.reason_catalog
+as restrictive for all to authenticated
+using (public.site_access_allowed())
+with check (public.site_access_allowed());
+
+drop policy if exists "site_pause_guard" on public.officer_adjustments;
+create policy "site_pause_guard" on public.officer_adjustments
+as restrictive for all to authenticated
+using (public.site_access_allowed())
+with check (public.site_access_allowed());
+
+drop policy if exists "site_pause_guard" on public.commendation_requests;
+create policy "site_pause_guard" on public.commendation_requests
+as restrictive for all to authenticated
+using (public.site_access_allowed())
+with check (public.site_access_allowed());
+
+drop policy if exists "site_pause_guard" on public.change_logs;
+create policy "site_pause_guard" on public.change_logs
+as restrictive for all to authenticated
+using (public.site_access_allowed())
+with check (public.site_access_allowed());
 
 drop policy if exists "officers_read_authenticated" on public.officers;
 drop policy if exists "officers_read_managers_and_self" on public.officers;
@@ -522,6 +649,12 @@ grant select on public.change_logs to authenticated;
 
 revoke all on function public.has_any_role(public.app_role[]) from public, anon;
 grant execute on function public.has_any_role(public.app_role[]) to authenticated;
+revoke all on function public.site_access_allowed() from public, anon;
+grant execute on function public.site_access_allowed() to authenticated;
+revoke all on function public.get_site_status() from public;
+grant execute on function public.get_site_status() to anon, authenticated;
+revoke all on function public.set_website_pause(boolean, text) from public, anon;
+grant execute on function public.set_website_pause(boolean, text) to authenticated;
 revoke all on function public.award_officer_star(uuid) from public, anon;
 grant execute on function public.award_officer_star(uuid) to authenticated;
 revoke all on function public.assign_profile_to_officer(uuid, uuid) from public, anon;
@@ -563,3 +696,9 @@ with check (
   bucket_id = 'profile-avatars'
   and (storage.foldername(name))[1] = (select auth.uid())::text
 );
+
+drop policy if exists "site_pause_guard" on storage.objects;
+create policy "site_pause_guard" on storage.objects
+as restrictive for all to authenticated
+using (public.site_access_allowed())
+with check (public.site_access_allowed());

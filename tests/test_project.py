@@ -61,6 +61,11 @@ class WebsiteProjectTests(unittest.TestCase):
         self.assertIn("assign_profile_to_officer", app)
         self.assertIn("review_commendation_request", app)
         self.assertIn("handleQuotaChange", app)
+        self.assertIn("<h1>Welcome!</h1>", app)
+        self.assertIn("Please note that the website is still in beta meaning there are still some bugs, If you find any bugs please contact the owner.", app)
+        self.assertIn('id="site-pause-form"', app)
+        self.assertIn("set_website_pause", app)
+        self.assertIn("renderPauseBlocked", app)
         self.assertIn("Officer is below 85%", app)
         self.assertIn("rank_catalog", app)
         self.assertIn("Change Logs", app)
@@ -106,6 +111,11 @@ class WebsiteProjectTests(unittest.TestCase):
         self.assertIn("Only HR, SHR, or Owner can link portal accounts", schema)
         self.assertIn("if p_status = 'approved' then", schema)
         self.assertIn("Resolve legacy clients that submit a reason label", schema)
+        self.assertIn("create table if not exists public.site_control", schema)
+        self.assertIn("create or replace function public.set_website_pause", schema)
+        self.assertIn("Only the Owner or an SHR can pause or resume the website.", schema)
+        self.assertIn("create or replace function public.site_access_allowed", schema)
+        self.assertIn("as restrictive for all to authenticated", schema)
 
     def test_no_demo_officer_seed_or_real_project_credentials(self):
         config = self.read("config.js")
