@@ -50,7 +50,7 @@ A responsive static website for managing an ERLC New York City police roleplay d
    To test the different views, invite separate email addresses as HR, SHR, and Officer, then link the Officer account to its officer record. No demo or shared-password accounts are seeded.
 10. Test an invitation with a staff email you control: the email code activates that pre-created account and allows the invitee to set a password. If no code arrives, check SMTP delivery, Auth templates, Supabase Auth logs, and the sign-in page's **Send a new code** action.
 
-The invitation function provisions the Auth user through the server-side Supabase Admin API. It creates the profile role before any browser session can access the site. Email delivery is requested from the browser using the public Auth client and `shouldCreateUser: false`, so an email code cannot create a role-less account.
+The invitation function provisions the Auth user through the server-side Supabase Admin API. It creates the profile role before any browser session can access the site. The browser requests a signup confirmation code for that existing, unconfirmed account through Supabase Auth's resend-signup endpoint; it does not create users or call the Admin API. The activation form verifies signup codes and retains compatibility with legacy email OTPs.
 
 ## GitHub Pages setup
 

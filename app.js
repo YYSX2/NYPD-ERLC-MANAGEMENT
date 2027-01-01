@@ -75,6 +75,30 @@ const reportError = (error, fallback = "The request could not be completed.") =>
   toast(message, "error");
   return message;
 };
+async function describeInviteFunctionError(error, email) {
+  let status = Number(error?.context?.status || 0);
+  let detail = error?.message || "The invitation could not be completed.";
+  if (error?.context && typeof error.context.clone === "function") {
+    try {
+      const response = error.context.clone();
+      status = response.status || status;
+      const body = await response.json();
+      detail = body?.error || body?.message || detail;
+    } catch {
+      // Preserve the SDK error when the function response is not JSON.
+    }
+  }
+  if (status === 409 || status === 422) {
+    return `Could not invite ${email} (HTTP ${status}). ${detail} If this account already exists, use Verify invite → Send a new code.`;
+  }
+  return detail;
+}
+function showResendMessage(message, type = "info") {
+  const status = document.getElementById("resend-message");
+  if (!status) return;
+  status.textContent = message;
+  status.className = `notice ${type}`;
+}
 const selectedRole = (role) => state.profile?.role === role;
 const profileAvatar = (name, url, className = "avatar") => url
   ? `<img class="${className} image-avatar" src="${escapeHtml(url)}" alt="${escapeHtml(name)} profile picture">`
@@ -153,6 +177,7 @@ function renderAuth(message = "") {
             <div class="field"><label for="confirm-password">Confirm password</label><input id="confirm-password" name="confirmPassword" type="password" autocomplete="new-password" required minlength="10" placeholder="Re-enter password"></div>
             <button class="button auth-submit" type="submit" ${SUPABASE_CONFIGURED ? "" : "disabled"}>Verify email and activate</button>
           </form>
+          <div id="resend-message" class="hidden" role="status" aria-live="polite"></div>
           <button class="button secondary small-button" style="margin-top:10px" data-action="resend-code" ${SUPABASE_CONFIGURED ? "" : "disabled"}>Send a new code</button>
           <p class="auth-help">Only accounts invited by an Owner or SHR can be activated.</p>
         </section>
@@ -725,11 +750,12 @@ async function sendInvite(form) {
   submit.disabled = true;
   try {
     const { data: result, error } = await state.supabase.functions.invoke("manage-invites", { body: { action: "invite", email, role } });
-    if (error) throw error;
+    if (error) throw new Error(await describeInviteFunctionError(error, email));
     if (!result?.ok) throw new Error(result?.error || "The invitation was not sent.");
-    const { error: codeError } = await state.supabase.auth.signInWithOtp({
+    const { error: codeError } = await state.supabase.auth.resend({
+      type: "signup",
       email,
-      options: { shouldCreateUser: false, emailRedirectTo: EMAIL_REDIRECT_TO }
+      options: { emailRedirectTo: EMAIL_REDIRECT_TO }
     });
     if (codeError) {
       throw new Error(`The account was created, but the verification code could not be sent. The invitee can use “Send a new code” on the sign-in page. ${codeError.message}`);
@@ -855,22 +881,35 @@ async function handleClick(event) {
   if (action === "resend-code") {
     const emailInput = document.getElementById("verify-email");
     const email = emailInput?.value.trim().toLowerCase();
-    if (!email) return toast("Enter the invited email address first.", "error");
+    if (!email) {
+      showResendMessage("Enter the invited email address first.", "error");
+      emailInput?.focus();
+      return;
+    }
     if (!emailInput.checkValidity()) {
       emailInput.reportValidity();
+      showResendMessage("Enter a valid invited email address.", "error");
       return;
     }
     const button = target;
     button.disabled = true;
+    showResendMessage("Sending a new verification code…");
     try {
-      const { error } = await state.supabase.auth.signInWithOtp({
+      const { error } = await state.supabase.auth.resend({
+        type: "signup",
         email,
-        options: { shouldCreateUser: false, emailRedirectTo: EMAIL_REDIRECT_TO }
+        options: { emailRedirectTo: EMAIL_REDIRECT_TO }
       });
       if (error) throw error;
-      toast(`A new verification code was sent to ${email}.`);
+      showResendMessage(`A new verification code was sent to ${email}. Check your inbox and spam folder.`, "success");
     } catch (error) {
-      reportError(error, "Could not send a new verification code.");
+      const status = Number(error?.status || error?.context?.status || 0);
+      const detail = error?.message || "Supabase could not send the verification code.";
+      const message = status === 409 || status === 422
+        ? `Supabase rejected the resend (HTTP ${status}). The account may already be confirmed or may not have a pending invite. ${detail}`
+        : `Could not send a new verification code${status ? ` (HTTP ${status})` : ""}. ${detail}`;
+      showResendMessage(message, "error");
+      toast(message, "error");
     } finally {
       button.disabled = false;
     }
@@ -910,7 +949,12 @@ async function handleVerify(form) {
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
-    const { data: verification, error: verifyError } = await state.supabase.auth.verifyOtp({ email, token, type: "email" });
+    let { data: verification, error: verifyError } = await state.supabase.auth.verifyOtp({ email, token, type: "signup" });
+    if (verifyError && /expired|invalid|otp|token/i.test(verifyError.message || "")) {
+      const legacyVerification = await state.supabase.auth.verifyOtp({ email, token, type: "email" });
+      verification = legacyVerification.data;
+      verifyError = legacyVerification.error;
+    }
     if (verifyError) throw verifyError;
     const { data: updated, error: updateError } = await state.supabase.auth.updateUser({ password });
     if (updateError) throw updateError;
