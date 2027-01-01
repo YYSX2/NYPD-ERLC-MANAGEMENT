@@ -496,8 +496,7 @@ function adjustmentForm(officerId, kind, returnToDetail = false) {
       const { error } = await state.supabase.from("officer_adjustments").insert({
         officer_id: officerId,
         action_type: kind,
-        reason: reason.label,
-        points: reason.points
+        reason_id: reason.id
       });
       if (error) throw error;
       closeDialog();
