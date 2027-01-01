@@ -8,6 +8,8 @@ A responsive static website for managing an ERLC New York City police roleplay d
 - Officer directory with search, status filters, details, callsign, rank, unit, status, stars, notes, and score. Managers can select an officer's Infraction or Commendation action directly from that officer's row.
 - HR and SHR award stars one at a time (up to five) from the officer row or details. Database permissions reject star changes from other roles; star awards appear in Change Logs.
 - Every staff member can edit their display name and upload a private JPG, PNG, or WebP profile picture (up to 3 MB) from **My Profile**. Pictures are available to signed-in portal users.
+- Officer accounts see a private dashboard with their username, rank, score percentage, infraction history, commendation requests, and a self-reported **Met quota ?** checkbox. HR/SHR/Owner link an officer's sign-in account from the officer edit form.
+- Officers can request a commendation from a configured reason. HR/SHR/Owner can approve or decline requests; approval applies the configured commendation points and records the action.
 - **Print roster / Save as PDF** on the Officers page opens the browser print dialog. Choose **Save as PDF** to export the currently filtered officer list.
 - Officer rows have direct Infraction and Commendation actions. The schema adds editable generic starter reason lists (not officer/demo records); Owner/SHR can remove or replace reasons and set point values. Scores start at 100%, are capped at 0–100%, and only scores strictly below 85% are flagged.
 - Change Logs, Owner/SHR-managed ranks and adjustment lists, and Owner/SHR account invitations.
@@ -43,7 +45,8 @@ A responsive static website for managing an ERLC New York City police roleplay d
 
    Verify the Edge Function has `SUPABASE_URL` and `SUPABASE_ANON_KEY` available in its environment, and set `SUPABASE_SERVICE_ROLE_KEY` as a **function secret** if it is not already available by default. Obtain the service-role/secret key from the project's API settings. Never put it in `config.js`, a public repository, a browser, or a GitHub Pages secret substituted into client code.
 8. In `config.js`, replace the project URL and anon/publishable key. These are intentionally public client values; security depends on RLS and the server-side invitation function, not on hiding the anon key. Do not replace them with the service-role key.
-9. Sign in as the Owner, add the department's rank options in **Settings**, review or replace the starter reason/point lists, then invite staff. Owner may invite any account role. SHR may invite HR and Officer accounts. Owner/SHR/HR can manage officer records; only Owner/SHR can manage rank and point-reason lists.
+9. Sign in as the Owner, add the department's rank options in **Settings**, review or replace the starter reason/point lists, then invite staff. Owner may invite any account role. SHR may invite HR and Officer accounts. Owner/SHR/HR can manage officer records and link accounts using **Linked portal account** in an officer record. Only Owner/SHR can manage rank and point-reason lists.
+   To test the different views, invite separate email addresses as HR, SHR, and Officer, then link the Officer account to its officer record. No demo or shared-password accounts are seeded.
 10. Test an invitation with a staff email you control: the email code activates that pre-created account and allows the invitee to set a password. If no code arrives, check SMTP delivery, Auth templates, Supabase Auth logs, and the sign-in page's **Send a new code** action.
 
 The invitation function provisions the Auth user through the server-side Supabase Admin API. It creates the profile role before any browser session can access the site. Email delivery is requested from the browser using the public Auth client and `shouldCreateUser: false`, so an email code cannot create a role-less account.
@@ -78,7 +81,7 @@ python -m unittest discover -s tests -v
 
 ## Security notes
 
-- RLS protects all app tables. Officers and adjustment history are readable only by authenticated users; officer changes and point adjustments are writable by Owner/SHR/HR; rank/reason catalogs are writable by Owner/SHR; only HR/SHR can award stars; change logs are readable by management roles.
+- RLS protects all app tables. Officers and adjustment history are readable by managers and each officer only for their own linked record; officer changes and point adjustments are writable by Owner/SHR/HR; officers can update only their own quota flag and submit commendation requests; only HR/SHR can award stars; change logs are readable by management roles.
 - Account roles and officer scores cannot be assigned directly by browser clients. Profiles are provisioned by the Edge Function or the one-time dashboard bootstrap; score changes are applied by a database trigger from configured adjustment reasons.
 - The initial Owner's profile role is trusted setup performed in the Supabase SQL Editor. Never expose service-role credentials.
 - There are no real people, officer profiles, credentials, or live secrets in the supplied project files.

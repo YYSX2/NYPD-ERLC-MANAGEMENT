@@ -56,6 +56,7 @@ create table if not exists public.officers (
   unit text,
   status text not null default 'Active' check (status in ('Active', 'On Leave', 'Inactive')),
   stars integer not null default 0 check (stars between 0 and 5),
+  met_quota boolean not null default false,
   score_percent numeric(5,2) not null default 100 check (score_percent between 0 and 100),
   notes text,
   created_by uuid references public.profiles(user_id) on delete set null,
@@ -67,6 +68,10 @@ create table if not exists public.officers (
   constraint officer_unit_length check (unit is null or char_length(trim(unit)) <= 80),
   constraint officer_notes_length check (notes is null or char_length(notes) <= 2000)
 );
+alter table public.officers add column if not exists met_quota boolean not null default false;
+alter table public.profiles add column if not exists officer_id uuid references public.officers(id) on delete set null;
+create unique index if not exists profiles_officer_id_unique
+  on public.profiles (officer_id) where officer_id is not null;
 
 drop index if exists public.officers_badge_unique_lower;
 alter table public.officers drop column if exists badge_number;
@@ -88,6 +93,23 @@ create table if not exists public.officer_adjustments (
 );
 create index if not exists officer_adjustments_officer_idx
   on public.officer_adjustments (officer_id, created_at desc);
+
+create table if not exists public.commendation_requests (
+  id uuid primary key default gen_random_uuid(),
+  officer_id uuid not null references public.officers(id) on delete cascade,
+  requester_id uuid not null references public.profiles(user_id) on delete cascade,
+  reason_id uuid not null references public.reason_catalog(id) on delete restrict,
+  details text,
+  status text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
+  reviewed_by uuid references public.profiles(user_id) on delete set null,
+  reviewed_at timestamptz,
+  created_at timestamptz not null default now(),
+  constraint commendation_request_details_length check (details is null or char_length(details) <= 500)
+);
+create index if not exists commendation_requests_status_created_idx
+  on public.commendation_requests (status, created_at desc);
+create index if not exists commendation_requests_officer_created_idx
+  on public.commendation_requests (officer_id, created_at desc);
 
 create table if not exists public.change_logs (
   id uuid primary key default gen_random_uuid(),
@@ -190,6 +212,7 @@ begin
       'unit', case when old.unit is distinct from new.unit then jsonb_build_object('before', old.unit, 'after', new.unit) end,
       'status', case when old.status is distinct from new.status then jsonb_build_object('before', old.status, 'after', new.status) end,
       'stars', case when old.stars is distinct from new.stars then jsonb_build_object('before', old.stars, 'after', new.stars) end,
+      'met_quota', case when old.met_quota is distinct from new.met_quota then jsonb_build_object('before', old.met_quota, 'after', new.met_quota) end,
       'notes', case when old.notes is distinct from new.notes then jsonb_build_object('before', old.notes, 'after', new.notes) end
     ));
     if changed_fields = '{}'::jsonb then
@@ -209,6 +232,69 @@ begin
 end;
 $$;
 
+create or replace function public.assign_profile_to_officer(p_user_id uuid, p_officer_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if not public.has_any_role(array['owner','shr','hr']::public.app_role[]) then
+    raise exception 'Only HR, SHR, or Owner can link portal accounts to officers.';
+  end if;
+  if not exists (select 1 from public.officers where id = p_officer_id) then
+    raise exception 'Officer record not found.';
+  end if;
+  if p_user_id is null then
+    update public.profiles set officer_id = null where officer_id = p_officer_id;
+    return;
+  end if;
+  if not exists (select 1 from public.profiles where user_id = p_user_id) then
+    raise exception 'Portal account not found.';
+  end if;
+  update public.profiles set officer_id = null
+    where officer_id = p_officer_id or user_id = p_user_id;
+  update public.profiles set officer_id = p_officer_id where user_id = p_user_id;
+end;
+$$;
+
+create or replace function public.review_commendation_request(
+  p_request_id uuid,
+  p_status text
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  request_row public.commendation_requests%rowtype;
+begin
+  if not public.has_any_role(array['owner','shr','hr']::public.app_role[]) then
+    raise exception 'Only HR, SHR, or Owner can review commendation requests.';
+  end if;
+  if p_status not in ('approved', 'rejected') then
+    raise exception 'Choose approve or decline for this request.';
+  end if;
+  select * into request_row
+    from public.commendation_requests
+    where id = p_request_id and status = 'pending'
+    for update;
+  if not found then
+    raise exception 'This request is no longer pending.';
+  end if;
+
+  update public.commendation_requests
+    set status = p_status, reviewed_by = auth.uid(), reviewed_at = now()
+    where id = p_request_id;
+
+  if p_status = 'approved' then
+    insert into public.officer_adjustments (officer_id, action_type, reason_id, actor_id)
+    values (request_row.officer_id, 'commendation', request_row.reason_id, auth.uid());
+  end if;
+end;
+$$;
+
 create or replace function public.apply_officer_adjustment()
 returns trigger
 language plpgsql
@@ -219,9 +305,21 @@ declare
   catalog_reason public.reason_catalog%rowtype;
   point_change integer;
 begin
-  select * into catalog_reason
-  from public.reason_catalog
-  where id = new.reason_id and kind = new.action_type;
+  if new.reason_id is not null then
+    select * into catalog_reason
+      from public.reason_catalog
+      where id = new.reason_id and kind = new.action_type;
+  elsif nullif(trim(new.reason), '') is not null then
+    -- Resolve legacy clients that submit a reason label instead of reason_id.
+    select * into catalog_reason
+      from public.reason_catalog
+      where kind = new.action_type and lower(trim(label)) = lower(trim(new.reason))
+      order by created_at
+      limit 1;
+    if found then
+      new.reason_id := catalog_reason.id;
+    end if;
+  end if;
   if not found then
     raise exception 'Select a configured reason for this adjustment.';
   end if;
@@ -271,6 +369,7 @@ alter table public.rank_catalog enable row level security;
 alter table public.reason_catalog enable row level security;
 alter table public.officers enable row level security;
 alter table public.officer_adjustments enable row level security;
+alter table public.commendation_requests enable row level security;
 alter table public.change_logs enable row level security;
 
 drop policy if exists "profiles_select_self_or_admin" on public.profiles;
@@ -282,6 +381,34 @@ create policy "profiles_update_self" on public.profiles
 for update to authenticated
 using (user_id = (select auth.uid()))
 with check (user_id = (select auth.uid()));
+
+drop policy if exists "officers_read_authenticated" on public.officers;
+drop policy if exists "officers_read_managers_and_self" on public.officers;
+create policy "officers_read_managers_and_self" on public.officers
+for select to authenticated
+using (
+  public.has_any_role(array['owner','shr','hr']::public.app_role[])
+  or exists (
+    select 1 from public.profiles p
+    where p.user_id = (select auth.uid()) and p.officer_id = officers.id
+  )
+);
+
+drop policy if exists "officers_update_self_quota" on public.officers;
+create policy "officers_update_self_quota" on public.officers
+for update to authenticated
+using (
+  exists (
+    select 1 from public.profiles p
+    where p.user_id = (select auth.uid()) and p.officer_id = officers.id
+  )
+)
+with check (
+  exists (
+    select 1 from public.profiles p
+    where p.user_id = (select auth.uid()) and p.officer_id = officers.id
+  )
+);
 
 drop policy if exists "ranks_read_authenticated" on public.rank_catalog;
 create policy "ranks_read_authenticated" on public.rank_catalog
@@ -302,8 +429,16 @@ using (public.has_any_role(array['owner','shr']::public.app_role[]))
 with check (public.has_any_role(array['owner','shr']::public.app_role[]));
 
 drop policy if exists "officers_read_authenticated" on public.officers;
-create policy "officers_read_authenticated" on public.officers
-for select to authenticated using (true);
+drop policy if exists "officers_read_managers_and_self" on public.officers;
+create policy "officers_read_managers_and_self" on public.officers
+for select to authenticated
+using (
+  public.has_any_role(array['owner','shr','hr']::public.app_role[])
+  or exists (
+    select 1 from public.profiles p
+    where p.user_id = (select auth.uid()) and p.officer_id = officers.id
+  )
+);
 drop policy if exists "officers_manage_hr_and_above" on public.officers;
 create policy "officers_manage_hr_and_above" on public.officers
 for all to authenticated
@@ -312,7 +447,14 @@ with check (public.has_any_role(array['owner','shr','hr']::public.app_role[]));
 
 drop policy if exists "adjustments_read_authenticated" on public.officer_adjustments;
 create policy "adjustments_read_authenticated" on public.officer_adjustments
-for select to authenticated using (true);
+for select to authenticated
+using (
+  public.has_any_role(array['owner','shr','hr']::public.app_role[])
+  or exists (
+    select 1 from public.profiles p
+    where p.user_id = (select auth.uid()) and p.officer_id = officer_adjustments.officer_id
+  )
+);
 drop policy if exists "adjustments_create_hr_and_above" on public.officer_adjustments;
 create policy "adjustments_create_hr_and_above" on public.officer_adjustments
 for insert to authenticated
@@ -321,6 +463,31 @@ with check (
   and exists (
     select 1 from public.reason_catalog rc
     where rc.id = reason_id and rc.kind = action_type
+  )
+);
+
+drop policy if exists "commendation_requests_read_own_or_manager" on public.commendation_requests;
+create policy "commendation_requests_read_own_or_manager" on public.commendation_requests
+for select to authenticated
+using (
+  requester_id = (select auth.uid())
+  or public.has_any_role(array['owner','shr','hr']::public.app_role[])
+);
+
+drop policy if exists "commendation_requests_insert_own" on public.commendation_requests;
+create policy "commendation_requests_insert_own" on public.commendation_requests
+for insert to authenticated
+with check (
+  requester_id = (select auth.uid())
+  and exists (
+    select 1 from public.profiles p
+    where p.user_id = (select auth.uid())
+      and p.role = 'officer'
+      and p.officer_id = commendation_requests.officer_id
+  )
+  and exists (
+    select 1 from public.reason_catalog r
+    where r.id = commendation_requests.reason_id and r.kind = 'commendation'
   )
 );
 
@@ -343,9 +510,13 @@ revoke insert (stars) on public.officers from anon, authenticated;
 revoke update (stars) on public.officers from anon, authenticated;
 grant insert (name, callsign, rank_id, unit, status, notes) on public.officers to authenticated;
 grant update (name, callsign, rank_id, unit, status, notes) on public.officers to authenticated;
+grant update (met_quota) on public.officers to authenticated;
 revoke all on public.officer_adjustments from anon, authenticated;
 grant select on public.officer_adjustments to authenticated;
-grant insert (officer_id, action_type, reason_id) on public.officer_adjustments to authenticated;
+grant insert (officer_id, action_type, reason_id, reason, points) on public.officer_adjustments to authenticated;
+revoke all on public.commendation_requests from anon, authenticated;
+grant select on public.commendation_requests to authenticated;
+grant insert (officer_id, requester_id, reason_id, details) on public.commendation_requests to authenticated;
 revoke all on public.change_logs from anon, authenticated;
 grant select on public.change_logs to authenticated;
 
@@ -353,6 +524,10 @@ revoke all on function public.has_any_role(public.app_role[]) from public, anon;
 grant execute on function public.has_any_role(public.app_role[]) to authenticated;
 revoke all on function public.award_officer_star(uuid) from public, anon;
 grant execute on function public.award_officer_star(uuid) to authenticated;
+revoke all on function public.assign_profile_to_officer(uuid, uuid) from public, anon;
+grant execute on function public.assign_profile_to_officer(uuid, uuid) to authenticated;
+revoke all on function public.review_commendation_request(uuid, text) from public, anon;
+grant execute on function public.review_commendation_request(uuid, text) to authenticated;
 revoke all on function public.set_officer_metadata() from public, anon, authenticated;
 revoke all on function public.log_officer_change() from public, anon, authenticated;
 revoke all on function public.apply_officer_adjustment() from public, anon, authenticated;
