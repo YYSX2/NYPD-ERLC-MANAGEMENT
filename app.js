@@ -6,6 +6,8 @@ const SUPABASE_CONFIGURED =
   CONFIG.anonKey.length > 24 &&
   !CONFIG.anonKey.includes("YOUR_");
 
+const EMAIL_REDIRECT_TO = "https://yysx2.github.io/NYPD-ERLC-MANAGEMENT/";
+
 const VIEWS = {
   dashboard: { title: "Dashboard", label: "Dashboard", glyph: "⌂" },
   officers: { title: "Officer directory", label: "Officers", glyph: "♙" },
@@ -727,7 +729,7 @@ async function sendInvite(form) {
     if (!result?.ok) throw new Error(result?.error || "The invitation was not sent.");
     const { error: codeError } = await state.supabase.auth.signInWithOtp({
       email,
-      options: { shouldCreateUser: false }
+      options: { shouldCreateUser: false, emailRedirectTo: EMAIL_REDIRECT_TO }
     });
     if (codeError) {
       throw new Error(`The account was created, but the verification code could not be sent. The invitee can use “Send a new code” on the sign-in page. ${codeError.message}`);
@@ -853,7 +855,10 @@ async function handleClick(event) {
   if (action === "resend-code") {
     const email = document.getElementById("verify-email")?.value.trim();
     if (!email) return toast("Enter the invited email address first.", "error");
-    const { error } = await state.supabase.auth.signInWithOtp({ email, options: { shouldCreateUser: false } });
+    const { error } = await state.supabase.auth.signInWithOtp({
+      email,
+      options: { shouldCreateUser: false, emailRedirectTo: EMAIL_REDIRECT_TO }
+    });
     if (error) return reportError(error, "Could not send a new verification code.");
     return toast("A new verification code was sent.");
   }
