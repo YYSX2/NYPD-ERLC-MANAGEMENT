@@ -6,8 +6,6 @@ const SUPABASE_CONFIGURED =
   CONFIG.anonKey.length > 24 &&
   !CONFIG.anonKey.includes("YOUR_");
 
-const EMAIL_REDIRECT_TO = "https://yysx2.github.io/NYPD-ERLC-MANAGEMENT/";
-
 const VIEWS = {
   dashboard: { title: "Dashboard", label: "Dashboard", glyph: "⌂" },
   officers: { title: "Officer directory", label: "Officers", glyph: "♙" },
@@ -29,6 +27,7 @@ const state = {
   siteStatusAvailable: true,
   siteAccessBlocked: false,
   authMessage: "",
+  authMessageType: "error",
   view: "dashboard",
   officers: [],
   ranks: [],
@@ -37,6 +36,12 @@ const state = {
   adjustments: [],
   commendationRequests: [],
   staffProfiles: [],
+  invites: [],
+  inviteFunctionError: "",
+  newInviteCode: "",
+  newInvite: null,
+  temporaryPassword: "",
+  temporaryPasswordUsername: "",
   adjustmentsWeekCount: 0,
   search: "",
   statusFilter: "all",
@@ -75,29 +80,29 @@ const reportError = (error, fallback = "The request could not be completed.") =>
   toast(message, "error");
   return message;
 };
-async function describeInviteFunctionError(error, email) {
-  let status = Number(error?.context?.status || 0);
-  let detail = error?.message || "The invitation could not be completed.";
-  if (error?.context && typeof error.context.clone === "function") {
-    try {
-      const response = error.context.clone();
-      status = response.status || status;
-      const body = await response.json();
-      detail = body?.error || body?.message || detail;
-    } catch {
-      // Preserve the SDK error when the function response is not JSON.
+const normalizeUsername = (value) => String(value || "").trim().toLowerCase();
+const validUsername = (value) => /^[a-z0-9._-]{3,24}$/.test(value);
+async function invokePortalAuth(body) {
+  const { data, error } = await state.supabase.functions.invoke("portal-auth", { body });
+  if (error) {
+    const status = Number(error?.context?.status || 0);
+    let detail = error?.message || "The secure account service could not be reached.";
+    if (error?.context && typeof error.context.clone === "function") {
+      try {
+        const response = error.context.clone();
+        const payload = await response.json();
+        detail = payload?.error || payload?.message || detail;
+      } catch {
+        // Retain the SDK's message when the Edge Function response is not JSON.
+      }
     }
+    if (status === 404 || /function.*(not found|unavailable)/i.test(detail)) {
+      throw new Error("Username authentication is not deployed yet. An Owner must deploy supabase/functions/portal-auth and apply the latest supabase/schema.sql.");
+    }
+    throw new Error(detail);
   }
-  if (status === 409 || status === 422) {
-    return `Could not invite ${email} (HTTP ${status}). ${detail} If this account already exists, use Verify invite → Send a new code.`;
-  }
-  return detail;
-}
-function showResendMessage(message, type = "info") {
-  const status = document.getElementById("resend-message");
-  if (!status) return;
-  status.textContent = message;
-  status.className = `notice ${type}`;
+  if (!data?.ok) throw new Error(data?.error || "The account request could not be completed.");
+  return data;
 }
 const selectedRole = (role) => state.profile?.role === role;
 const profileAvatar = (name, url, className = "avatar") => url
@@ -111,7 +116,7 @@ function appFrame() {
     .filter(([key]) => key !== "settings" || isAdmin())
     .map(([key, item]) => `<button class="nav-link ${state.view === key ? "active" : ""}" data-action="navigate" data-view="${key}">
       <span class="nav-glyph" aria-hidden="true">${item.glyph}</span><span>${item.label}</span></button>`).join("");
-  const profileName = state.profile?.display_name || state.user?.email || "Member";
+  const profileName = state.profile?.display_name || state.profile?.username || "Member";
   return `<div class="app-shell">
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-brand"><div class="sidebar-logo-box"><img class="sidebar-logo-image" src="./assets/nypd-logo.png" alt="NYPD logo"></div>
@@ -154,37 +159,62 @@ function renderAuth(message = "") {
         <div class="brand-lockup"><div class="brand-logo-box"><img class="brand-logo-image" src="./assets/nypd-logo.png" alt="NYPD logo"></div><div><div class="brand-name">NYPD MANAGEMENT</div><div class="brand-subtitle">Personnel Services</div></div></div>
         ${configuredNotice}
         ${renderPauseNotice()}
-        <div id="auth-message" class="${message ? "notice error" : "hidden"}" role="status">${escapeHtml(message)}</div>
+        <div id="auth-message" class="${message ? `notice ${state.authMessageType}` : "hidden"}" role="status">${escapeHtml(message)}</div>
         <div class="auth-switch" role="tablist" aria-label="Account access">
           <button type="button" role="tab" aria-selected="true" data-action="auth-tab" data-tab="signin">Sign in</button>
-          <button type="button" role="tab" aria-selected="false" data-action="auth-tab" data-tab="verify">Verify invite</button>
+          <button type="button" role="tab" aria-selected="false" data-action="auth-tab" data-tab="invite">Activate invite</button>
         </div>
         <section id="signin-panel">
-          <h2>Welcome back</h2><p>Sign in with your department email and password.</p>
+          <h2>Welcome back</h2><p>Sign in with your department username and password.</p>
           <form id="login-form" class="form-stack">
-            <div class="field"><label for="login-email">Email address</label><input id="login-email" name="email" type="email" autocomplete="username" required placeholder="name@example.com"></div>
+            <div class="field"><label for="login-username">Username</label><input id="login-username" name="username" type="text" autocomplete="username" required minlength="3" maxlength="24" pattern="[A-Za-z0-9._-]{3,24}" placeholder="department.username"></div>
             <div class="field"><label for="login-password">Password</label><input id="login-password" name="password" type="password" autocomplete="current-password" required placeholder="Enter your password"></div>
-            <button class="button auth-submit" type="submit" ${SUPABASE_CONFIGURED ? "" : "disabled"}>Sign in securely</button>
+            <button class="button auth-submit" type="submit" ${SUPABASE_CONFIGURED ? "" : "disabled"}>Sign in</button>
           </form>
-          <p class="auth-help">New account? Ask an Owner or SHR to send you an invitation. Self-registration is disabled.</p>
+          <p class="auth-help">New account? Ask an Owner or SHR for your username and single-use invite code. No email is sent.</p>
         </section>
-        <section id="verify-panel" class="hidden">
-          <h2>Activate your invite</h2><p>Enter the email code sent by an Owner or SHR, then choose your password.</p>
+        <section id="invite-panel" class="hidden">
+          <h2>Activate your invite</h2><p>Enter the pre-assigned username and single-use code from an Owner or SHR.</p>
           <form id="verify-form" class="form-stack">
-            <div class="field"><label for="verify-email">Invited email</label><input id="verify-email" name="email" type="email" autocomplete="email" required placeholder="name@example.com"></div>
-            <div class="field"><label for="verify-code">Email verification code</label><input id="verify-code" name="code" inputmode="numeric" autocomplete="one-time-code" required minlength="6" maxlength="8" placeholder="Enter the code from your email"></div>
-            <div class="field"><label for="new-password">Create password</label><input id="new-password" name="password" type="password" autocomplete="new-password" required minlength="10" placeholder="At least 10 characters"></div>
-            <div class="field"><label for="confirm-password">Confirm password</label><input id="confirm-password" name="confirmPassword" type="password" autocomplete="new-password" required minlength="10" placeholder="Re-enter password"></div>
-            <button class="button auth-submit" type="submit" ${SUPABASE_CONFIGURED ? "" : "disabled"}>Verify email and activate</button>
+            <div class="field"><label for="invite-username">Username</label><input id="invite-username" name="username" type="text" autocomplete="username" required minlength="3" maxlength="24" pattern="[A-Za-z0-9._-]{3,24}" placeholder="department.username"></div>
+            <div class="field"><label for="invite-code">Invite code</label><input id="invite-code" name="invite_code" type="text" autocomplete="one-time-code" required maxlength="128" placeholder="Paste your single-use code"></div>
+            <div class="field"><label for="invite-display-name">Display name</label><input id="invite-display-name" name="display_name" type="text" maxlength="100" placeholder="Name shown in the portal"></div>
+            <div class="field"><label for="invite-contact">Contact handle (optional)</label><input id="invite-contact" name="contact_handle" type="text" maxlength="120" placeholder="Optional way to contact you"></div>
+            <div class="field"><label for="invite-discord">Discord handle (optional)</label><input id="invite-discord" name="discord_handle" type="text" maxlength="80" placeholder="Discord username"></div>
+            <div class="field"><label for="invite-roblox">Roblox username (optional)</label><input id="invite-roblox" name="roblox_username" type="text" maxlength="80" placeholder="Roblox username"></div>
+            <div class="field"><label for="invite-password">Create password</label><input id="invite-password" name="password" type="password" autocomplete="new-password" required minlength="10" placeholder="At least 10 characters"></div>
+            <div class="field"><label for="invite-confirm-password">Confirm password</label><input id="invite-confirm-password" name="confirm_password" type="password" autocomplete="new-password" required minlength="10" placeholder="Re-enter password"></div>
+            <button class="button auth-submit" type="submit" ${SUPABASE_CONFIGURED ? "" : "disabled"}>Create account</button>
           </form>
-          <div id="resend-message" class="hidden" role="status" aria-live="polite"></div>
-          <button class="button secondary small-button" style="margin-top:10px" data-action="resend-code" ${SUPABASE_CONFIGURED ? "" : "disabled"}>Send a new code</button>
-          <p class="auth-help">Only accounts invited by an Owner or SHR can be activated.</p>
+          <p class="auth-help">Accounts are created only with a valid, unexpired invite. Supabase does not send email for this flow.</p>
         </section>
+        <div class="notice info" style="margin-top:16px">If username sign-in or invite activation reports that <code>portal-auth</code> is unavailable, an Owner must deploy that Edge Function and apply the latest <code>supabase/schema.sql</code>.</div>
         <div class="auth-footer">Property of NYPD · To Serve and Protect</div>
       </div>
     </section>
   </div>`;
+}
+
+function renderAccountGate(mode) {
+  const isPasswordChange = mode === "password";
+  const username = state.profile?.username || "";
+  return `<main class="pause-screen"><section class="auth-card pause-card">
+    <div class="brand-name">NYPD MANAGEMENT</div>
+    <h2>${isPasswordChange ? "Change your password" : "Set your department username"}</h2>
+    <p>${isPasswordChange
+      ? "An Owner or SHR reset your password. Choose a new password before accessing the portal."
+      : "This existing account needs a username before using the updated sign-in system."}</p>
+    <form id="${isPasswordChange ? "forced-password-form" : "legacy-migration-form"}" class="form-stack">
+      ${isPasswordChange
+        ? `<div class="field"><label for="gate-current-password">Current password${state.profile?.must_change_password ? " (temporary)" : ""}</label><input id="gate-current-password" name="current_password" type="password" autocomplete="current-password" ${state.profile?.must_change_password ? "" : "required"} minlength="1"></div>`
+        : `<div class="field"><label for="migration-username">Choose username</label><input id="migration-username" name="username" type="text" required minlength="3" maxlength="24" pattern="[A-Za-z0-9._-]{3,24}" autocomplete="username" placeholder="department.username"></div>`}
+      ${isPasswordChange ? `<div class="field"><label for="gate-new-password">New password</label><input id="gate-new-password" name="new_password" type="password" autocomplete="new-password" required minlength="10" placeholder="At least 10 characters"></div>
+      <div class="field"><label for="gate-confirm-password">Confirm new password</label><input id="gate-confirm-password" name="confirm_password" type="password" autocomplete="new-password" required minlength="10" placeholder="Re-enter the new password"></div>` : ""}
+      <div id="gate-error" class="hidden" role="status"></div>
+      <button class="button auth-submit" type="submit">${isPasswordChange ? "Save password" : "Set username"}</button>
+    </form>
+    <button class="button secondary" style="margin-top:10px" data-action="signout">Sign out</button>
+  </section><div class="toast-stack" aria-live="polite"></div></main>`;
 }
 
 function renderBetaNotice() {
@@ -262,7 +292,7 @@ function renderDashboard() {
 function renderOfficerDashboard() {
   const officer = state.officers.find((item) => item.id === state.profile?.officer_id);
   if (!officer) {
-    return `<div class="page-heading"><div><div class="eyebrow">Personnel workspace</div><h2>Officer dashboard</h2><p>Welcome, ${escapeHtml(state.profile?.display_name || state.user?.email || "Officer")}.</p></div></div>
+    return `<div class="page-heading"><div><div class="eyebrow">Personnel workspace</div><h2>Officer dashboard</h2><p>Welcome, ${escapeHtml(state.profile?.display_name || state.profile?.username || "Officer")}.</p></div></div>
       <article class="card"><h3>Officer record not linked</h3><p class="muted">Ask HR or an SHR to link your portal account to your officer record. Your percentage, rank, and infraction history will appear here once linked.</p></article>`;
   }
   const infractions = state.adjustments.filter((item) => item.officer_id === officer.id && item.action_type === "infraction");
@@ -279,7 +309,7 @@ function renderOfficerDashboard() {
       <article class="card officer-identity-card">
         <div class="officer-card-header">${profileAvatar(officer.name, state.profile?.avatar_url, "officer-avatar")}<div><h3>${escapeHtml(officer.name)}</h3><p>${escapeHtml(officer.callsign || "No callsign")}</p></div><span class="badge ${String(officer.status).toLowerCase() === "active" ? "green" : ""}">${escapeHtml(officer.status || "Active")}</span></div>
         <div class="detail-grid officer-identity-details">
-          <div class="detail-item"><label>Username</label><strong>${escapeHtml(state.profile?.display_name || "Officer")}</strong><small>${escapeHtml(state.user?.email || "")}</small></div>
+          <div class="detail-item"><label>Username</label><strong>@${escapeHtml(state.profile?.username || "—")}</strong><small>${escapeHtml(state.profile?.display_name || "Officer")}</small></div>
           <div class="detail-item"><label>Rank</label><strong>${escapeHtml(officer.rank?.name || "Unranked")}</strong></div>
           <div class="detail-item"><label>Personnel percentage</label><strong>${scoreMarkup(officer.score_percent, true)}</strong></div>
           <label class="quota-toggle"><input type="checkbox" data-action="met-quota" data-id="${escapeHtml(officer.id)}" ${officer.met_quota ? "checked" : ""}><span><strong>Met quota ?</strong><small>Mark your quota status for this period.</small></span></label>
@@ -334,12 +364,46 @@ function renderLogs() {
     </article>`;
 }
 
+function renderAccountManagement() {
+  if (!isAdmin()) return "";
+  const accountRows = state.staffProfiles.map((profile) => {
+    const disabled = Boolean(profile.disabled_at);
+    const statusBadges = [
+      profile.must_change_password ? '<span class="badge amber">Password reset required</span>' : "",
+      disabled ? '<span class="badge red">Disabled</span>' : "",
+      !profile.username ? '<span class="badge amber">Username setup needed</span>' : ""
+    ].filter(Boolean).join(" ");
+    const actions = profile.user_id === state.user.id
+      ? '<span class="muted small">Manage your password in My Profile</span>'
+      : !profile.username
+        ? `<button class="button small-button" data-action="legacy-invite" data-id="${escapeHtml(profile.user_id)}">Issue activation code</button>`
+        : `<div class="row-actions">
+            <button class="button secondary small-button" data-action="account-reset" data-id="${escapeHtml(profile.user_id)}">Reset password</button>
+            <button class="button secondary small-button" data-action="account-signout" data-id="${escapeHtml(profile.user_id)}">Force sign out</button>
+            <button class="button ${disabled ? "" : "danger"} small-button" data-action="account-disable" data-id="${escapeHtml(profile.user_id)}" data-disabled="${disabled}">${disabled ? "Reactivate" : "Disable"}</button>
+          </div>`;
+    return `<div class="account-row"><div class="account-identity"><strong>${escapeHtml(profile.display_name || profile.username || "Staff account")}</strong><small>${profile.username ? `@${escapeHtml(profile.username)}` : "Legacy account"} · ${escapeHtml(ROLE_LABELS[profile.role] || profile.role)}</small><div class="account-badges">${statusBadges}</div><small>Last active: ${escapeHtml(fmtDate(profile.last_active_at, true))}</small></div>${actions}</div>`;
+  }).join("");
+  const inviteRows = state.invites.filter((invite) => !invite.used_at && !invite.revoked_at).map((invite) => {
+    const expired = new Date(invite.expires_at).getTime() <= Date.now();
+    return `<div class="account-row"><div class="account-identity"><strong>@${escapeHtml(invite.username)} · ${escapeHtml(ROLE_LABELS[invite.role] || invite.role)}</strong><small>${invite.rank_id ? "Rank pre-assigned" : "No rank pre-assigned"} · expires ${escapeHtml(fmtDate(invite.expires_at, true))}${expired ? " · Expired" : ""}</small></div><button class="button secondary small-button" data-action="invite-revoke" data-id="${escapeHtml(invite.id)}" ${expired ? "disabled" : ""}>Revoke</button></div>`;
+  }).join("");
+  return `<article class="card settings-span"><div class="card-title-row"><div><h3>Accounts and invitations</h3><p>Reset passwords, revoke sessions, disable accounts, and manage one-time invite codes.</p></div></div>
+    ${state.inviteFunctionError ? `<div class="notice info">${escapeHtml(state.inviteFunctionError)} Check that <code>portal-auth</code> is deployed and the latest schema is applied.</div>` : ""}
+    ${state.newInviteCode ? `<div class="notice success"><strong>Invite code for @${escapeHtml(state.newInvite.username)}</strong><br><code class="invite-code">${escapeHtml(state.newInviteCode)}</code> <button class="button secondary small-button" data-action="invite-copy">Copy invite</button><br>Share this code securely. It is shown only once and expires ${escapeHtml(fmtDate(state.newInvite.expires_at, true))}.</div>` : ""}
+    ${state.temporaryPassword ? `<div class="notice success"><strong>Temporary password for @${escapeHtml(state.temporaryPasswordUsername)}</strong><br><code class="invite-code">${escapeHtml(state.temporaryPassword)}</code> <button class="button secondary small-button" data-action="password-copy">Copy password</button><br>Share securely; the next sign-in requires a password change.</div>` : ""}
+    <div class="account-list">${accountRows || '<p class="muted small">No portal accounts found.</p>'}</div>
+    <h4>Active invite codes</h4><div class="account-list">${inviteRows || '<p class="muted small">No active invite codes.</p>'}</div>
+  </article>`;
+}
+
 function renderSettings() {
   if (!isAdmin()) return `<div class="access-denied">You do not have permission to manage portal settings.</div>`;
-  const rankOptions = state.ranks.map((rank) => `<div class="catalog-item"><div><strong>${escapeHtml(rank.name)}</strong><small>Order ${escapeHtml(rank.sort_order ?? 0)}</small></div><button class="button secondary small-button" data-action="rank-delete" data-id="${escapeHtml(rank.id)}" aria-label="Remove ${escapeHtml(rank.name)}">Remove</button></div>`).join("");
+  const rankItems = state.ranks.map((rank) => `<div class="catalog-item"><div><strong>${escapeHtml(rank.name)}</strong><small>Order ${escapeHtml(rank.sort_order ?? 0)}</small></div><button class="button secondary small-button" data-action="rank-delete" data-id="${escapeHtml(rank.id)}" aria-label="Remove ${escapeHtml(rank.name)}">Remove</button></div>`).join("");
   const infractionOptions = state.reasons.filter((reason) => reason.kind === "infraction").map((reason) => `<div class="catalog-item"><div><strong>${escapeHtml(reason.label)}</strong><small>−${escapeHtml(reason.points)} points</small></div><button class="button secondary small-button" data-action="reason-delete" data-id="${escapeHtml(reason.id)}">Remove</button></div>`).join("");
   const commendationOptions = state.reasons.filter((reason) => reason.kind === "commendation").map((reason) => `<div class="catalog-item"><div><strong>${escapeHtml(reason.label)}</strong><small>+${escapeHtml(reason.points)} points</small></div><button class="button secondary small-button" data-action="reason-delete" data-id="${escapeHtml(reason.id)}">Remove</button></div>`).join("");
-  return `<div class="page-heading"><div><div class="eyebrow">Administration</div><h2>Portal settings</h2><p>Configure the staff invitation flow, officer ranks, and point reason lists. To apply points, open Officers and choose an action beside that officer.</p></div></div>
+  const rankOptions = state.ranks.map((rank) => `<option value="${escapeHtml(rank.id)}">${escapeHtml(rank.name)}</option>`).join("");
+  return `<div class="page-heading"><div><div class="eyebrow">Administration</div><h2>Portal settings</h2><p>Configure staff invites and accounts, officer ranks, and point reason lists. To apply points, open Officers and choose an action beside that officer.</p></div></div>
     <div class="settings-grid">
       <article class="card settings-span"><div class="card-title-row"><div><h3>Website access</h3><p>Pause access for everyone except Owners and SHRs.</p></div><span class="badge ${state.siteStatusAvailable ? state.siteStatus.paused ? "amber" : "green" : ""}">${state.siteStatusAvailable ? state.siteStatus.paused ? "Paused" : "Online" : "Setup required"}</span></div>
         ${!state.siteStatusAvailable ? `<div class="notice info">Run the latest <code>supabase/schema.sql</code> to enable secure website pause controls.</div>` : `
@@ -347,15 +411,19 @@ function renderSettings() {
         <form id="site-pause-form" class="form-stack"><div class="field"><label for="site-pause-reason">Reason shown while paused *</label><textarea id="site-pause-reason" name="reason" required maxlength="500" placeholder="Explain why access is temporarily paused"></textarea></div><button class="button danger" type="submit">Pause website</button></form>`}
         `}
       </article>
-      <article class="card settings-span"><div class="card-title-row"><div><h3>Invite a staff account</h3><p>Only Owner/SHR can initiate account creation; invitees verify email and set a password.</p></div></div>
-        <form id="invite-form" class="form-inline"><div class="field"><label for="invite-email">Staff email</label><input id="invite-email" name="email" type="email" required placeholder="name@example.com"></div>
+      <article class="card settings-span"><div class="card-title-row"><div><h3>Create invite code</h3><p>Single-use account codes; no email is sent. Choose a username and role before sharing.</p></div></div>
+        <form id="invite-form" class="form-inline">
+          <div class="field"><label for="invite-username">Username</label><input id="invite-username" name="username" type="text" required minlength="3" maxlength="24" pattern="[A-Za-z0-9._-]{3,24}" placeholder="department.username"></div>
           <div class="field"><label for="invite-role">Role</label><select id="invite-role" name="role"><option value="officer">Officer</option><option value="hr">HR</option>${selectedRole("owner") ? '<option value="shr">SHR</option><option value="owner">Owner</option>' : ""}</select></div>
-          <button class="button" type="submit">Send invite</button></form>
-        <div class="notice info role-note">SHR can invite HR and Officer accounts. Owner can invite any role. The initial Owner profile is created once through the Supabase SQL editor.</div>
+          <div class="field"><label for="invite-rank">Pre-assign rank (optional)</label><select id="invite-rank" name="rank_id"><option value="">No rank</option>${rankOptions}</select></div>
+          <div class="field"><label for="invite-expiry">Expires in</label><select id="invite-expiry" name="expiry_days"><option value="1">1 day</option><option value="3">3 days</option><option value="7" selected>7 days</option><option value="14">14 days</option><option value="30">30 days</option></select></div>
+          <button class="button" type="submit">Create invite</button></form>
+        <div class="notice info role-note">SHR can invite HR and Officer accounts. Owner can invite any role. Codes can be copied once and revoked before use.</div>
       </article>
+      ${renderAccountManagement()}
       <article class="card"><div class="card-title-row"><div><h3>Officer ranks</h3><p>Manage the rank options in officer records.</p></div></div>
         <form id="rank-form" class="form-inline"><div class="field"><label for="rank-name">Rank name</label><input id="rank-name" name="name" required maxlength="60" placeholder="e.g. Sergeant"></div><div class="field"><label for="rank-order">Display order</label><input id="rank-order" name="sort_order" type="number" min="0" max="999" value="0"></div><button class="button" type="submit">Add rank</button></form>
-        <div class="catalog-list">${rankOptions || `<div class="muted small">No ranks added yet. Add the department’s rank options above.</div>`}</div>
+        <div class="catalog-list">${rankItems || `<div class="muted small">No ranks added yet. Add the department’s rank options above.</div>`}</div>
       </article>
       <article class="card"><div class="card-title-row"><div><h3>Infraction reasons</h3><p>Each selected infraction deducts its configured points.</p></div></div>
         <form id="infraction-form" class="form-inline"><div class="field"><label for="infraction-label">Reason</label><input id="infraction-label" name="label" required maxlength="90" placeholder="e.g. Unprofessional conduct"></div><div class="field"><label for="infraction-points">Points to remove</label><input id="infraction-points" name="points" type="number" min="1" max="100" required placeholder="5"></div><button class="button" type="submit">Add reason</button></form>
@@ -375,14 +443,27 @@ function renderProfile() {
   return `<div class="page-heading"><div><div class="eyebrow">Account</div><h2>My profile</h2><p>Update the name and picture shown in the personnel portal.</p></div></div>
     <div class="profile-grid">
       <article class="card profile-card">
-        <div class="profile-preview">${profileAvatar(displayName, profile?.avatar_url, "profile-avatar")}<div><strong>${escapeHtml(displayName)}</strong><small>${escapeHtml(ROLE_LABELS[profile?.role] || "Member")}</small></div></div>
+        <div class="profile-preview">${profileAvatar(displayName, profile?.avatar_url, "profile-avatar")}<div><strong>${escapeHtml(displayName)}</strong><small>${escapeHtml(ROLE_LABELS[profile?.role] || "Member")} · @${escapeHtml(profile?.username || "")}</small></div></div>
         ${!state.profileSchemaReady ? '<div class="notice info">Profile editing needs the latest Supabase schema. An Owner must run <code>supabase/schema.sql</code>.</div>' : `
         ${state.profileAvatarError ? `<div class="notice error">${escapeHtml(state.profileAvatarError)}</div>` : ""}
         <form id="profile-form" class="form-stack">
           <div class="field"><label for="profile-display-name">Display name</label><input id="profile-display-name" name="display_name" required maxlength="100" value="${escapeHtml(displayName)}" autocomplete="name"></div>
-          <button class="button" type="submit">Save display name</button>
+          <div class="field"><label for="profile-contact">Contact handle (optional)</label><input id="profile-contact" name="contact_handle" maxlength="120" value="${escapeHtml(profile?.contact_handle || "")}" placeholder="Optional contact"></div>
+          <div class="field"><label for="profile-discord">Discord handle (optional)</label><input id="profile-discord" name="discord_handle" maxlength="80" value="${escapeHtml(profile?.discord_handle || "")}" placeholder="Discord username"></div>
+          <div class="field"><label for="profile-roblox">Roblox username (optional)</label><input id="profile-roblox" name="roblox_username" maxlength="80" value="${escapeHtml(profile?.roblox_username || "")}" placeholder="Roblox username"></div>
+          <button class="button" type="submit">Save profile</button>
         </form>
         `}
+      </article>
+      <article class="card profile-card">
+        <div class="card-title-row"><div><h3>Change my password</h3><p>Enter your current password to set a new one. You’ll sign in again after saving.</p></div></div>
+        <form id="password-change-form" class="form-stack">
+          <div class="field"><label for="current-password">Current password</label><input id="current-password" name="current_password" type="password" autocomplete="current-password" required></div>
+          <div class="field"><label for="profile-new-password">New password</label><input id="profile-new-password" name="new_password" type="password" autocomplete="new-password" required minlength="10" placeholder="At least 10 characters"></div>
+          <div class="field"><label for="profile-confirm-password">Confirm new password</label><input id="profile-confirm-password" name="confirm_password" type="password" autocomplete="new-password" required minlength="10"></div>
+          <div id="profile-password-error" class="hidden" role="status"></div>
+          <button class="button" type="submit">Change password</button>
+        </form>
       </article>
       <article class="card profile-card">
         <div class="card-title-row"><div><h3>Profile picture</h3><p>Choose a JPG, PNG, or WebP image up to 3 MB.</p></div></div>
@@ -416,6 +497,14 @@ function render() {
     app.innerHTML = renderAuth(state.authMessage);
     return;
   }
+  if (state.profile.must_change_password) {
+    app.innerHTML = renderAccountGate("password");
+    return;
+  }
+  if (!state.profile.username) {
+    app.innerHTML = renderAccountGate("username");
+    return;
+  }
   if (state.profile?.role === "officer" && ["officers", "logs", "settings"].includes(state.view)) state.view = "dashboard";
   if (state.view === "settings" && !isAdmin()) state.view = "dashboard";
   if (state.view === "logs" && !isManager()) state.view = "dashboard";
@@ -444,12 +533,10 @@ async function fetchAppData() {
     }
   }
   const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
-  let profileResult = await client.from("profiles").select("user_id,display_name,role,avatar_path,officer_id").eq("user_id", state.user.id).single();
+  const profileResult = await client.from("profiles")
+    .select("user_id,username,display_name,role,avatar_path,officer_id,assigned_rank_id,contact_handle,discord_handle,roblox_username,must_change_password,disabled_at,last_active_at")
+    .eq("user_id", state.user.id).single();
   state.profileSchemaReady = true;
-  if (profileResult.error && ["42703", "PGRST204"].includes(profileResult.error.code) && profileResult.error.message.includes("avatar_path")) {
-    profileResult = await client.from("profiles").select("user_id,display_name,role,officer_id").eq("user_id", state.user.id).single();
-    state.profileSchemaReady = false;
-  }
   if (profileResult.error) throw profileResult.error;
   state.profile = profileResult.data;
   const manager = isManager();
@@ -473,7 +560,7 @@ async function fetchAppData() {
     adjustmentCountQuery,
     client.from("commendation_requests").select("id,officer_id,requester_id,reason_id,details,status,created_at,officer:officers(name,callsign),reason:reason_catalog(label,points)").order("created_at", { ascending: false }).limit(100),
     manager
-      ? client.from("profiles").select("user_id,display_name,role,officer_id").order("display_name")
+      ? client.from("profiles").select("user_id,username,display_name,role,officer_id,assigned_rank_id,must_change_password,disabled_at,last_active_at,created_at").order("display_name")
       : Promise.resolve({ data: [], error: null })
   ]);
   const requiredResults = [officersResult, ranksResult, reasonsResult, logsResult, adjustmentsResult, adjustmentCountResult, requestsResult, staffProfilesResult];
@@ -498,12 +585,23 @@ async function fetchAppData() {
   state.commendationRequests = requestsResult.data || [];
   state.staffProfiles = staffProfilesResult.data || [];
   state.adjustmentsWeekCount = adjustmentCountResult.count || 0;
+  state.inviteFunctionError = "";
+  state.invites = [];
+  if (isAdmin()) {
+    try {
+      const result = await invokePortalAuth({ action: "list_invites" });
+      state.invites = result.invites || [];
+    } catch (error) {
+      state.inviteFunctionError = error.message || "The secure account service is unavailable.";
+    }
+  }
   render();
 }
 
 async function startAuthenticatedApp(user) {
   state.user = user;
   state.authMessage = "";
+  state.authMessageType = "error";
   try {
     await fetchAppData();
   } catch (error) {
@@ -648,6 +746,7 @@ function officerForm(officer = null) {
 function officerDetail(officerId) {
   const officer = state.officers.find((item) => item.id === officerId);
   if (!officer) return;
+  const linkedProfile = state.staffProfiles.find((profile) => profile.officer_id === officer.id);
   const score = Number(officer.score_percent || 0);
   const adjustments = state.adjustments.filter((item) => item.officer_id === officer.id).slice(0, 6);
   const adjustmentHistory = adjustments.length ? `<div class="list-stack">${adjustments.map((item) => `<div class="list-row"><div class="list-main"><strong>${escapeHtml(item.reason || titleCase(item.action_type))}</strong><small>${escapeHtml(titleCase(item.action_type))} · ${escapeHtml(fmtDate(item.created_at))}</small></div><span class="badge ${item.action_type === "infraction" ? "red" : "green"}">${item.action_type === "infraction" ? "−" : "+"}${escapeHtml(item.points)}</span></div>`).join("")}</div>` : `<div class="muted small">No adjustments recorded.</div>`;
@@ -658,6 +757,7 @@ function officerDetail(officerId) {
       <div class="detail-item"><label>Stars awarded</label><strong>${"★".repeat(Number(officer.stars || 0)) || "—"}</strong>${canAwardStars() ? `<button class="button secondary small-button" data-action="star-award" data-id="${escapeHtml(officer.id)}" ${Number(officer.stars || 0) >= 5 ? "disabled title=\"Maximum of five stars\"" : ""}>★ Award star</button>` : `<small>Stars are awarded by HR or SHR.</small>`}</div><div class="detail-item"><label>Record updated</label><strong>${escapeHtml(fmtDate(officer.updated_at, true))}</strong></div>
       <div class="detail-item" style="grid-column:1/-1"><label>Personnel notes</label><strong>${escapeHtml(officer.notes || "No notes.")}</strong></div>
     </div>
+    ${isAdmin() && linkedProfile ? `<div class="account-row"><div class="account-identity"><strong>Portal account: @${escapeHtml(linkedProfile.username || "username not set")}</strong><small>${escapeHtml(ROLE_LABELS[linkedProfile.role] || linkedProfile.role)} · Last active ${escapeHtml(fmtDate(linkedProfile.last_active_at, true))}</small>${linkedProfile.must_change_password ? '<span class="badge amber">Password reset required</span>' : ""}${linkedProfile.disabled_at ? '<span class="badge red">Disabled</span>' : ""}</div><div class="row-actions">${linkedProfile.username ? `<button class="button secondary small-button" data-action="account-reset" data-id="${escapeHtml(linkedProfile.user_id)}">Reset password</button><button class="button secondary small-button" data-action="account-signout" data-id="${escapeHtml(linkedProfile.user_id)}">Force sign out</button><button class="button ${linkedProfile.disabled_at ? "" : "danger"} small-button" data-action="account-disable" data-id="${escapeHtml(linkedProfile.user_id)}" data-disabled="${Boolean(linkedProfile.disabled_at)}">${linkedProfile.disabled_at ? "Reactivate" : "Disable"}</button>` : `<button class="button small-button" data-action="legacy-invite" data-id="${escapeHtml(linkedProfile.user_id)}">Issue activation code</button>`}</div></div>` : ""}
     <div style="margin-top:20px"><div class="card-title-row"><div><h3>Infraction and commendation history</h3><p>Recent point adjustments</p></div>${isManager() ? `<div class="heading-actions"><button class="button secondary small-button" data-action="adjustment" data-kind="infraction" data-id="${escapeHtml(officer.id)}">Add Infraction</button><button class="button small-button" data-action="adjustment" data-kind="commendation" data-id="${escapeHtml(officer.id)}">Add Commendation</button></div>` : ""}</div>${adjustmentHistory}</div>
     ${isManager() ? `<div class="dialog-actions"><button class="button secondary" data-action="dialog-close">Close</button><button class="button" data-action="officer-edit" data-id="${escapeHtml(officer.id)}">Edit officer</button></div>` : `<div class="dialog-actions"><button class="button secondary" data-action="dialog-close">Close</button></div>`}
   `, { wide: true });
@@ -740,32 +840,112 @@ async function awardStar(officerId, returnToDetail = false) {
 async function sendInvite(form) {
   if (!canInvite()) return;
   const data = new FormData(form);
-  const email = String(data.get("email") || "").trim().toLowerCase();
+  const username = normalizeUsername(data.get("username"));
   const role = String(data.get("role") || "");
-  if (!email || !["officer", "hr", ...(state.profile.role === "owner" ? ["shr", "owner"] : [])].includes(role)) {
-    toast("Choose a valid email and role.", "error");
+  const rankId = String(data.get("rank_id") || "") || null;
+  const expiryDays = Number(data.get("expiry_days") || 7);
+  if (!validUsername(username) || !["officer", "hr", ...(state.profile.role === "owner" ? ["shr", "owner"] : [])].includes(role)) {
+    toast("Enter a valid username and role.", "error");
+    return;
+  }
+  if (rankId && role !== "officer") {
+    toast("Only Officer accounts can be assigned an officer rank.", "error");
     return;
   }
   const submit = form.querySelector('button[type="submit"]');
   submit.disabled = true;
   try {
-    const { data: result, error } = await state.supabase.functions.invoke("manage-invites", { body: { action: "invite", email, role } });
-    if (error) throw new Error(await describeInviteFunctionError(error, email));
-    if (!result?.ok) throw new Error(result?.error || "The invitation was not sent.");
-    const { error: codeError } = await state.supabase.auth.resend({
-      type: "signup",
-      email,
-      options: { emailRedirectTo: EMAIL_REDIRECT_TO }
+    const result = await invokePortalAuth({
+      action: "create_invite",
+      username,
+      role,
+      rank_id: rankId,
+      expiry_days: expiryDays
     });
-    if (codeError) {
-      throw new Error(`The account was created, but the verification code could not be sent. The invitee can use “Send a new code” on the sign-in page. ${codeError.message}`);
-    }
+    state.newInviteCode = result.invite_code;
+    state.newInvite = result.invite;
     form.reset();
-    toast(`Verification code sent to ${email}.`);
+    await refreshData();
+    toast(`Single-use invite created for @${username}. Copy the code before leaving Settings.`);
   } catch (error) {
     reportError(error, "Could not create the invitation.");
   } finally {
     submit.disabled = false;
+  }
+}
+
+function legacyInviteForm(userId) {
+  if (!isAdmin()) return;
+  const profile = state.staffProfiles.find((item) => item.user_id === userId);
+  if (!profile || profile.username) return;
+  const ranks = state.ranks.map((rank) => `<option value="${escapeHtml(rank.id)}" ${profile.assigned_rank_id === rank.id ? "selected" : ""}>${escapeHtml(rank.name)}</option>`).join("");
+  showDialog("Issue legacy activation code", `Set a username for ${profile.display_name || "this existing account"}. Its existing role and officer link will be kept.`, `<form id="legacy-invite-form" class="form-stack">
+    <div class="field"><label for="legacy-username">Username *</label><input id="legacy-username" name="username" required minlength="3" maxlength="24" pattern="[A-Za-z0-9._-]{3,24}" placeholder="department.username"></div>
+    <div class="field"><label>Assigned role</label><input value="${escapeHtml(ROLE_LABELS[profile.role] || profile.role)}" disabled></div>
+    ${profile.role === "officer" ? `<div class="field"><label for="legacy-rank">Pre-assign rank (optional)</label><select id="legacy-rank" name="rank_id"><option value="">Keep current officer rank</option>${ranks}</select></div>` : ""}
+    <div class="field"><label for="legacy-expiry">Expires in</label><select id="legacy-expiry" name="expiry_days"><option value="1">1 day</option><option value="3">3 days</option><option value="7" selected>7 days</option><option value="14">14 days</option><option value="30">30 days</option></select></div>
+    <div class="dialog-actions"><button type="button" class="button secondary" data-action="dialog-close">Cancel</button><button class="button" type="submit">Create code</button></div>
+  </form>`);
+  const form = document.getElementById("legacy-invite-form");
+  form?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const username = normalizeUsername(data.get("username"));
+    if (!validUsername(username)) return toast("Enter a valid username.", "error");
+    const submit = form.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    try {
+      const result = await invokePortalAuth({
+        action: "create_invite",
+        username,
+        role: profile.role,
+        rank_id: String(data.get("rank_id") || "") || null,
+        expiry_days: Number(data.get("expiry_days") || 7),
+        target_user_id: userId
+      });
+      state.newInviteCode = result.invite_code;
+      state.newInvite = result.invite;
+      closeDialog();
+      await refreshData();
+      toast(`Activation code created for @${username}. Share it securely.`);
+    } catch (error) {
+      submit.disabled = false;
+      reportError(error, "Could not create the legacy account activation code.");
+    }
+  });
+}
+
+async function managePortalAccount(action, userId, disabled = false) {
+  if (!isAdmin()) return;
+  const profile = state.staffProfiles.find((item) => item.user_id === userId);
+  const username = profile?.username || "this account";
+  let message;
+  let body;
+  if (action === "account-reset") {
+    message = `Reset the password for @${username}? A temporary password will be shown once and all sessions will be revoked.`;
+    body = { action: "reset_password", target_user_id: userId };
+  } else if (action === "account-signout") {
+    message = `Revoke all current sessions for @${username}?`;
+    body = { action: "force_signout", target_user_id: userId };
+  } else {
+    const nextDisabled = !disabled;
+    message = `${nextDisabled ? "Disable" : "Reactivate"} @${username}?`;
+    body = { action: "set_disabled", target_user_id: userId, disabled: nextDisabled };
+  }
+  if (!window.confirm(message)) return;
+  try {
+    const result = await invokePortalAuth(body);
+    if (result.temporary_password) {
+      state.temporaryPassword = result.temporary_password;
+      state.temporaryPasswordUsername = result.username;
+    } else {
+      if (action === "account-reset") toast(`Password reset for @${result.username}.`);
+      else if (action === "account-signout") toast(`All sessions revoked for @${username}.`);
+      else toast(body.disabled ? `@${username} disabled.` : `@${username} reactivated.`);
+    }
+    await refreshData();
+  } catch (error) {
+    reportError(error, "Could not update this account.");
   }
 }
 
@@ -818,6 +998,15 @@ function setTheme() {
   render();
 }
 
+async function copySecret(value, label) {
+  try {
+    await navigator.clipboard.writeText(value);
+    toast(`${label} copied.`);
+  } catch {
+    toast(`Copy was blocked by the browser. Select and copy the ${label.toLowerCase()} shown on screen.`, "error");
+  }
+}
+
 async function handleClick(event) {
   const target = event.target.closest("[data-action]");
   if (!target) return;
@@ -836,8 +1025,27 @@ async function handleClick(event) {
   if (action === "auth-tab") {
     document.querySelectorAll(".auth-switch [role=tab]").forEach((button) => button.setAttribute("aria-selected", String(button === target)));
     document.getElementById("signin-panel")?.classList.toggle("hidden", tab !== "signin");
-    document.getElementById("verify-panel")?.classList.toggle("hidden", tab !== "verify");
+    document.getElementById("invite-panel")?.classList.toggle("hidden", tab !== "invite");
     document.getElementById("auth-message")?.classList.add("hidden");
+    return;
+  }
+  if (action === "invite-copy") return state.newInviteCode && copySecret(state.newInviteCode, "Invite code");
+  if (action === "password-copy") return state.temporaryPassword && copySecret(state.temporaryPassword, "Temporary password");
+  if (action === "legacy-invite") return legacyInviteForm(id);
+  if (action === "account-reset" || action === "account-signout") return managePortalAccount(action, id);
+  if (action === "account-disable") return managePortalAccount(action, id, target.dataset.disabled === "true");
+  if (action === "invite-revoke") {
+    const invite = state.invites.find((item) => item.id === id);
+    if (!invite || !window.confirm(`Revoke the unused invite code for @${invite.username}?`)) return;
+    try {
+      await invokePortalAuth({ action: "revoke_invite", invite_id: id });
+      state.newInviteCode = "";
+      state.newInvite = null;
+      await refreshData();
+      toast(`Invite for @${invite.username} revoked.`);
+    } catch (error) {
+      reportError(error, "Could not revoke this invite.");
+    }
     return;
   }
   if (action === "signout") {
@@ -878,69 +1086,50 @@ async function handleClick(event) {
   }
   if (action === "dialog-close") return closeDialog();
   if (action === "backdrop" && event.target === target) return closeDialog();
-  if (action === "resend-code") {
-    const emailInput = document.getElementById("verify-email");
-    const email = emailInput?.value.trim().toLowerCase();
-    if (!email) {
-      showResendMessage("Enter the invited email address first.", "error");
-      emailInput?.focus();
-      return;
-    }
-    if (!emailInput.checkValidity()) {
-      emailInput.reportValidity();
-      showResendMessage("Enter a valid invited email address.", "error");
-      return;
-    }
-    const button = target;
-    button.disabled = true;
-    showResendMessage("Sending a new verification code…");
-    try {
-      const { error } = await state.supabase.auth.resend({
-        type: "signup",
-        email,
-        options: { emailRedirectTo: EMAIL_REDIRECT_TO }
-      });
-      if (error) throw error;
-      showResendMessage(`A new verification code was sent to ${email}. Check your inbox and spam folder.`, "success");
-    } catch (error) {
-      const status = Number(error?.status || error?.context?.status || 0);
-      const detail = error?.message || "Supabase could not send the verification code.";
-      const message = status === 409 || status === 422
-        ? `Supabase rejected the resend (HTTP ${status}). The account may already be confirmed or may not have a pending invite. ${detail}`
-        : `Could not send a new verification code${status ? ` (HTTP ${status})` : ""}. ${detail}`;
-      showResendMessage(message, "error");
-      toast(message, "error");
-    } finally {
-      button.disabled = false;
-    }
-  }
 }
 
 async function handleLogin(form) {
   const data = new FormData(form);
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
-  const { data: result, error } = await state.supabase.auth.signInWithPassword({
-    email: String(data.get("email") || "").trim(),
-    password: String(data.get("password") || "")
-  });
-  button.disabled = false;
-  if (error) {
-    const message = document.getElementById("auth-message");
-    message.textContent = error.message;
+  const message = document.getElementById("auth-message");
+  try {
+    const result = await invokePortalAuth({
+      action: "login",
+      username: normalizeUsername(data.get("username")),
+      password: String(data.get("password") || "")
+    });
+    const { data: session, error } = await state.supabase.auth.setSession(result.session);
+    if (error) throw error;
+    state.user = session.user;
+    state.profile = result.profile;
+    if (result.must_change_password) return render();
+    await startAuthenticatedApp(session.user);
+  } catch (error) {
+    message.textContent = error.message || "Sign-in failed.";
     message.className = "notice error";
-    return;
+  } finally {
+    button.disabled = false;
   }
-  await startAuthenticatedApp(result.user);
 }
 
 async function handleVerify(form) {
   const data = new FormData(form);
-  const email = String(data.get("email") || "").trim().toLowerCase();
-  const token = String(data.get("code") || "").trim();
+  const username = normalizeUsername(data.get("username"));
+  const inviteCode = String(data.get("invite_code") || "").trim();
   const password = String(data.get("password") || "");
-  const confirmation = String(data.get("confirmPassword") || "");
+  const confirmation = String(data.get("confirm_password") || "");
   const message = document.getElementById("auth-message");
+  if (!validUsername(username)) {
+    message.textContent = "Username must be 3–24 characters using letters, numbers, dots, underscores, or hyphens.";
+    message.className = "notice error";
+    return;
+  }
+  if (!inviteCode) {
+    message.textContent = "Enter your invite code.";
+    message.className = "notice error";
+    return;
+  }
   if (password.length < 10 || password !== confirmation) {
     message.textContent = password !== confirmation ? "Passwords do not match." : "Choose a password with at least 10 characters.";
     message.className = "notice error";
@@ -949,37 +1138,123 @@ async function handleVerify(form) {
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
-    let { data: verification, error: verifyError } = await state.supabase.auth.verifyOtp({ email, token, type: "signup" });
-    if (verifyError && /expired|invalid|otp|token/i.test(verifyError.message || "")) {
-      const legacyVerification = await state.supabase.auth.verifyOtp({ email, token, type: "email" });
-      verification = legacyVerification.data;
-      verifyError = legacyVerification.error;
+    const result = await invokePortalAuth({
+      action: "redeem_invite",
+      username,
+      invite_code: inviteCode,
+      password,
+      display_name: String(data.get("display_name") || "").trim(),
+      contact_handle: String(data.get("contact_handle") || "").trim(),
+      discord_handle: String(data.get("discord_handle") || "").trim(),
+      roblox_username: String(data.get("roblox_username") || "").trim()
+    });
+    if (!result.session) {
+      state.authMessage = result.message || "Account activated. Sign in with your new username and password.";
+      state.authMessageType = "success";
+      document.querySelectorAll(".auth-switch [role=tab]").forEach((item) => item.setAttribute("aria-selected", String(item.dataset.tab === "signin")));
+      document.getElementById("signin-panel")?.classList.remove("hidden");
+      document.getElementById("invite-panel")?.classList.add("hidden");
+      message.textContent = state.authMessage;
+      message.className = "notice success";
+      return;
     }
-    if (verifyError) throw verifyError;
-    const { data: updated, error: updateError } = await state.supabase.auth.updateUser({ password });
-    if (updateError) throw updateError;
-    await startAuthenticatedApp(updated.user || verification.user);
+    const { data: session, error } = await state.supabase.auth.setSession(result.session);
+    if (error) throw error;
+    await startAuthenticatedApp(session.user);
   } catch (error) {
-    message.textContent = error.message || "Email verification failed.";
+    message.textContent = error.message || "Invite activation failed.";
     message.className = "notice error";
   } finally {
     button.disabled = false;
   }
 }
 
+async function handleSelfMigration(form) {
+  const data = new FormData(form);
+  const username = normalizeUsername(data.get("username"));
+  const error = document.getElementById("gate-error");
+  if (!validUsername(username)) {
+    error.textContent = "Username must be 3–24 characters using letters, numbers, dots, underscores, or hyphens.";
+    error.className = "notice error";
+    return;
+  }
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const result = await invokePortalAuth({ action: "migrate_self", username });
+    state.profile = result.profile;
+    await fetchAppData();
+    toast(`Username @${username} is ready. Your existing password is unchanged.`);
+  } catch (caught) {
+    error.textContent = caught.message || "Could not update this account.";
+    error.className = "notice error";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function handlePasswordChange(form, forced = false) {
+  const data = new FormData(form);
+  const currentPassword = String(data.get("current_password") || "");
+  const newPassword = String(data.get("new_password") || "");
+  const confirmation = String(data.get("confirm_password") || "");
+  const error = document.getElementById(forced ? "gate-error" : "profile-password-error");
+  if ((!forced || !state.profile?.must_change_password) && !currentPassword) {
+    error.textContent = "Enter your current password.";
+    error.className = "notice error";
+    return;
+  }
+  if (newPassword.length < 10 || newPassword.length > 200) {
+    error.textContent = "Choose a password with at least 10 characters.";
+    error.className = "notice error";
+    return;
+  }
+  if (newPassword !== confirmation) {
+    error.textContent = "New passwords do not match.";
+    error.className = "notice error";
+    return;
+  }
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const result = await invokePortalAuth({
+      action: "change_password",
+      current_password: currentPassword,
+      new_password: newPassword
+    });
+    await state.supabase.auth.signOut({ scope: "local" });
+    state.user = null;
+    state.profile = null;
+    state.authMessage = result.message || "Password changed. Sign in again with your username and new password.";
+    state.authMessageType = "success";
+    render();
+  } catch (caught) {
+    error.textContent = caught.message || "Could not change the password.";
+    error.className = "notice error";
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function handleProfileSave(form) {
-  const displayName = String(new FormData(form).get("display_name") || "").trim();
+  const data = new FormData(form);
+  const displayName = String(data.get("display_name") || "").trim();
   if (!displayName) return toast("Enter a display name.", "error");
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
-    const { data, error } = await state.supabase.from("profiles")
-      .update({ display_name: displayName })
+    const { data: updatedProfile, error } = await state.supabase.from("profiles")
+      .update({
+        display_name: displayName,
+        contact_handle: String(data.get("contact_handle") || "").trim() || null,
+        discord_handle: String(data.get("discord_handle") || "").trim() || null,
+        roblox_username: String(data.get("roblox_username") || "").trim() || null
+      })
       .eq("user_id", state.user.id)
-      .select("display_name")
+      .select("display_name,contact_handle,discord_handle,roblox_username")
       .single();
     if (error) throw error;
-    state.profile.display_name = data.display_name;
+    state.profile = { ...state.profile, ...updatedProfile };
     render();
     toast("Display name updated.");
   } catch (error) {
@@ -1137,7 +1412,7 @@ async function init() {
   try {
     const { createClient } = await import("https://esm.sh/@supabase/supabase-js@2");
     state.supabase = createClient(CONFIG.url, CONFIG.anonKey, {
-      auth: { autoRefreshToken: true, persistSession: true, detectSessionInUrl: true }
+      auth: { autoRefreshToken: true, persistSession: true, detectSessionInUrl: false }
     });
     const { data: statusData, error: statusError } = await state.supabase.rpc("get_site_status");
     if (!statusError) {
@@ -1164,9 +1439,18 @@ async function init() {
       } else if (event.target.id === "verify-form") {
         event.preventDefault();
         await handleVerify(event.target);
+      } else if (event.target.id === "forced-password-form") {
+        event.preventDefault();
+        await handlePasswordChange(event.target, true);
+      } else if (event.target.id === "legacy-migration-form") {
+        event.preventDefault();
+        await handleSelfMigration(event.target);
       } else if (event.target.id === "profile-form") {
         event.preventDefault();
         await handleProfileSave(event.target);
+      } else if (event.target.id === "password-change-form") {
+        event.preventDefault();
+        await handlePasswordChange(event.target);
       } else if (event.target.id === "avatar-form") {
         event.preventDefault();
         await handleAvatarUpload(event.target);
@@ -1192,11 +1476,26 @@ async function init() {
     });
     const { data, error } = await state.supabase.auth.getSession();
     if (error) throw error;
-    if (data.session?.user) await startAuthenticatedApp(data.session.user);
-    else render();
+    if (data.session?.user) {
+      try {
+        const portalSession = await invokePortalAuth({ action: "session" });
+        state.user = data.session.user;
+        state.profile = portalSession.profile;
+        if (portalSession.must_change_password || !portalSession.profile?.username) render();
+        else await startAuthenticatedApp(data.session.user);
+      } catch (sessionError) {
+        await state.supabase.auth.signOut({ scope: "local" });
+        state.user = null;
+        state.profile = null;
+        state.authMessage = sessionError.message || "Your session could not be restored.";
+        state.authMessageType = "error";
+        render();
+      }
+    } else render();
   } catch (error) {
     console.error("Supabase initialization failed:", error);
     state.authMessage = `Could not initialize Supabase. Check the project URL/key and network access. ${error.message || ""}`;
+    state.authMessageType = "error";
     render();
   }
 }

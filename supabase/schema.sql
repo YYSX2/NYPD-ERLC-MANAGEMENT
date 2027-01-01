@@ -1,5 +1,5 @@
 -- Apply this complete script in the Supabase SQL editor before using the website.
--- The initial Owner profile is created separately in README.md after the first Auth user exists.
+-- Create the initial Owner through the one-time invite-code SQL in README.md.
 
 create extension if not exists pgcrypto;
 
@@ -17,6 +17,32 @@ create table if not exists public.profiles (
   constraint profiles_display_name_length check (char_length(display_name) between 1 and 100)
 );
 alter table public.profiles add column if not exists avatar_path text;
+alter table public.profiles add column if not exists username text;
+alter table public.profiles add column if not exists contact_handle text;
+alter table public.profiles add column if not exists discord_handle text;
+alter table public.profiles add column if not exists roblox_username text;
+alter table public.profiles add column if not exists must_change_password boolean not null default false;
+alter table public.profiles add column if not exists disabled_at timestamptz;
+alter table public.profiles add column if not exists last_active_at timestamptz;
+alter table public.profiles add column if not exists sessions_revoked_at timestamptz;
+do $$ begin
+  alter table public.profiles
+    add constraint profiles_username_format
+    check (username is null or (username = lower(trim(username)) and username ~ '^[a-z0-9._-]{3,24}$'));
+exception when duplicate_object then null;
+end $$;
+do $$ begin
+  alter table public.profiles
+    add constraint profiles_contact_handles_length
+    check (
+      (contact_handle is null or char_length(trim(contact_handle)) <= 120)
+      and (discord_handle is null or char_length(trim(discord_handle)) <= 80)
+      and (roblox_username is null or char_length(trim(roblox_username)) <= 80)
+    );
+exception when duplicate_object then null;
+end $$;
+create unique index if not exists profiles_username_unique
+  on public.profiles (username) where username is not null;
 
 create table if not exists public.site_control (
   id boolean primary key default true check (id),
@@ -38,6 +64,8 @@ create table if not exists public.rank_catalog (
   created_at timestamptz not null default now(),
   constraint rank_name_length check (char_length(trim(name)) between 1 and 60)
 );
+alter table public.profiles
+  add column if not exists assigned_rank_id uuid references public.rank_catalog(id) on delete set null;
 
 create table if not exists public.reason_catalog (
   id uuid primary key default gen_random_uuid(),
@@ -138,6 +166,66 @@ update public.change_logs
 set details = details - 'badge_number'
 where details ? 'badge_number';
 
+create or replace function public.portal_auth_session_exists()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select auth.uid() is not null and exists (
+    select 1
+    from auth.sessions s
+    where s.user_id = (select auth.uid())
+      and s.id::text = (select auth.jwt() ->> 'session_id')
+  );
+$$;
+
+create or replace function public.current_portal_session_valid()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select public.portal_auth_session_exists()
+    and exists (
+      select 1
+      from public.profiles p
+      where p.user_id = (select auth.uid())
+        and p.disabled_at is null
+        and not p.must_change_password
+    );
+$$;
+
+create table if not exists public.portal_invites (
+  id uuid primary key default gen_random_uuid(),
+  code_hash text not null unique,
+  username text not null,
+  role public.app_role not null,
+  rank_id uuid references public.rank_catalog(id) on delete set null,
+  target_user_id uuid references public.profiles(user_id) on delete cascade,
+  created_by uuid references public.profiles(user_id) on delete set null,
+  used_by uuid references public.profiles(user_id) on delete set null,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  used_at timestamptz,
+  revoked_at timestamptz,
+  constraint portal_invite_username_format check (username = lower(trim(username)) and username ~ '^[a-z0-9._-]{3,24}$'),
+  constraint portal_invite_expiry check (expires_at > created_at),
+  constraint portal_invite_rank_role check (rank_id is null or role = 'officer')
+);
+create index if not exists portal_invites_pending_idx
+  on public.portal_invites (expires_at desc) where used_at is null and revoked_at is null;
+
+create table if not exists public.portal_login_limits (
+  username text primary key,
+  failed_attempts integer not null default 0 check (failed_attempts >= 0),
+  locked_until timestamptz,
+  updated_at timestamptz not null default now(),
+  constraint portal_login_username_format check (username = lower(trim(username)) and username ~ '^[a-z0-9._-]{3,24}$')
+);
+
 create or replace function public.has_any_role(required_roles public.app_role[])
 returns boolean
 language sql
@@ -150,7 +238,7 @@ as $$
     from public.profiles p
     where p.user_id = (select auth.uid())
       and p.role = any (required_roles)
-  );
+  ) and public.current_portal_session_valid();
 $$;
 
 create or replace function public.site_access_allowed()
@@ -161,8 +249,11 @@ security definer
 set search_path = public
 as $$
   select
-    not coalesce((select sc.paused from public.site_control sc where sc.id), false)
-    or public.has_any_role(array['owner','shr']::public.app_role[]);
+    public.current_portal_session_valid()
+    and (
+      not coalesce((select sc.paused from public.site_control sc where sc.id), false)
+      or public.has_any_role(array['owner','shr']::public.app_role[])
+    );
 $$;
 
 create or replace function public.get_site_status()
@@ -175,8 +266,11 @@ as $$
   select
     coalesce(sc.paused, false),
     coalesce(sc.pause_reason, ''),
-    not coalesce(sc.paused, false)
-      or public.has_any_role(array['owner','shr']::public.app_role[])
+    (auth.uid() is null or public.current_portal_session_valid())
+      and (
+        not coalesce(sc.paused, false)
+        or public.has_any_role(array['owner','shr']::public.app_role[])
+      )
   from (select true as id) singleton
   left join public.site_control sc on sc.id = singleton.id;
 $$;
@@ -331,7 +425,16 @@ begin
   end if;
   update public.profiles set officer_id = null
     where officer_id = p_officer_id or user_id = p_user_id;
-  update public.profiles set officer_id = p_officer_id where user_id = p_user_id;
+  update public.profiles
+    set officer_id = p_officer_id
+    where user_id = p_user_id;
+  update public.officers o
+    set rank_id = p.assigned_rank_id
+    from public.profiles p
+    where p.user_id = p_user_id
+      and p.officer_id = p_officer_id
+      and p.assigned_rank_id is not null
+      and o.id = p_officer_id;
 end;
 $$;
 
@@ -623,10 +726,144 @@ create policy "logs_read_managers" on public.change_logs
 for select to authenticated
 using (public.has_any_role(array['owner','shr','hr']::public.app_role[]));
 
+create or replace function public.complete_portal_invite(
+  p_code_hash text,
+  p_user_id uuid,
+  p_display_name text,
+  p_contact_handle text default null,
+  p_discord_handle text default null,
+  p_roblox_username text default null
+)
+returns table(invited_username text, invited_role public.app_role, invited_rank_id uuid)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  invite_row public.portal_invites%rowtype;
+  clean_name text;
+begin
+  select * into invite_row
+  from public.portal_invites
+  where code_hash = p_code_hash
+    and used_at is null
+    and revoked_at is null
+    and expires_at > now()
+  for update;
+  if not found then
+    raise exception 'This invite code is invalid, expired, or already used.';
+  end if;
+  if invite_row.target_user_id is not null and invite_row.target_user_id <> p_user_id then
+    raise exception 'This invite code is assigned to a different existing account.';
+  end if;
+  if exists (
+    select 1 from public.profiles p
+    where p.username = invite_row.username
+      and p.user_id <> coalesce(invite_row.target_user_id, p_user_id)
+  ) then
+    raise exception 'That username is already in use.';
+  end if;
+  clean_name := coalesce(nullif(trim(p_display_name), ''), invite_row.username);
+  if char_length(clean_name) > 100 then
+    raise exception 'Display name must be 100 characters or fewer.';
+  end if;
+
+  if invite_row.target_user_id is null then
+    insert into public.profiles (
+      user_id, username, display_name, role, assigned_rank_id,
+      contact_handle, discord_handle, roblox_username
+    ) values (
+      p_user_id, invite_row.username, clean_name, invite_row.role, invite_row.rank_id,
+      nullif(trim(p_contact_handle), ''), nullif(trim(p_discord_handle), ''), nullif(trim(p_roblox_username), '')
+    );
+  else
+    update public.profiles
+      set username = invite_row.username,
+          display_name = clean_name,
+          role = invite_row.role,
+          assigned_rank_id = invite_row.rank_id,
+          contact_handle = nullif(trim(p_contact_handle), ''),
+          discord_handle = nullif(trim(p_discord_handle), ''),
+          roblox_username = nullif(trim(p_roblox_username), '')
+      where user_id = invite_row.target_user_id;
+    if invite_row.rank_id is not null then
+      update public.officers
+        set rank_id = invite_row.rank_id
+        where id = (select p.officer_id from public.profiles p where p.user_id = invite_row.target_user_id);
+    end if;
+  end if;
+
+  update public.portal_invites
+    set used_by = p_user_id, used_at = now()
+    where id = invite_row.id;
+  insert into public.change_logs (officer_id, actor_id, action, summary, details)
+  values (
+    (select p.officer_id from public.profiles p where p.user_id = p_user_id),
+    p_user_id,
+    'account_invite_redeemed',
+    format('Account invite redeemed: %s (%s)', invite_row.username, invite_row.role),
+    jsonb_build_object('target_username', invite_row.username, 'role', invite_row.role, 'rank_id', invite_row.rank_id, 'invited_by', invite_row.created_by)
+  );
+  return query select invite_row.username, invite_row.role, invite_row.rank_id;
+end;
+$$;
+
+create or replace function public.register_portal_login_failure(p_username text)
+returns timestamptz
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  new_lock timestamptz;
+begin
+  insert into public.portal_login_limits (username, failed_attempts, locked_until, updated_at)
+  values (p_username, 1, null, now())
+  on conflict (username) do update
+    set failed_attempts = case
+          when portal_login_limits.locked_until is not null and portal_login_limits.locked_until <= now() then 1
+          else portal_login_limits.failed_attempts + 1
+        end,
+        locked_until = case
+          when portal_login_limits.locked_until > now() then portal_login_limits.locked_until
+          when portal_login_limits.locked_until is not null and portal_login_limits.locked_until <= now() then null
+          when portal_login_limits.failed_attempts + 1 >= 5 then now() + interval '15 minutes'
+          else null
+        end,
+        updated_at = now()
+  returning locked_until into new_lock;
+  return new_lock;
+end;
+$$;
+
+create or replace function public.clear_portal_login_failures(p_username text)
+returns void
+language sql
+security definer
+set search_path = public
+as $$
+  delete from public.portal_login_limits where username = p_username;
+$$;
+
+create or replace function public.revoke_portal_sessions(p_user_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.profiles set sessions_revoked_at = now() where user_id = p_user_id;
+  delete from auth.sessions where user_id = p_user_id;
+end;
+$$;
+
+alter table public.portal_invites enable row level security;
+alter table public.portal_login_limits enable row level security;
+
 -- Public website clients cannot assign their own account roles or scores.
 revoke all on public.profiles from anon, authenticated;
 grant select on public.profiles to authenticated;
-grant update (display_name, avatar_path) on public.profiles to authenticated;
+grant update (display_name, avatar_path, contact_handle, discord_handle, roblox_username) on public.profiles to authenticated;
 revoke all on public.rank_catalog from anon, authenticated;
 grant select, insert, update, delete on public.rank_catalog to authenticated;
 revoke all on public.reason_catalog from anon, authenticated;
@@ -646,9 +883,15 @@ grant select on public.commendation_requests to authenticated;
 grant insert (officer_id, requester_id, reason_id, details) on public.commendation_requests to authenticated;
 revoke all on public.change_logs from anon, authenticated;
 grant select on public.change_logs to authenticated;
+revoke all on public.portal_invites, public.portal_login_limits from anon, authenticated;
+grant all on public.portal_invites, public.portal_login_limits to service_role;
 
 revoke all on function public.has_any_role(public.app_role[]) from public, anon;
 grant execute on function public.has_any_role(public.app_role[]) to authenticated;
+revoke all on function public.current_portal_session_valid() from public, anon;
+grant execute on function public.current_portal_session_valid() to authenticated, service_role;
+revoke all on function public.portal_auth_session_exists() from public, anon;
+grant execute on function public.portal_auth_session_exists() to authenticated, service_role;
 revoke all on function public.site_access_allowed() from public, anon;
 grant execute on function public.site_access_allowed() to authenticated;
 revoke all on function public.get_site_status() from public;
@@ -664,6 +907,14 @@ grant execute on function public.review_commendation_request(uuid, text) to auth
 revoke all on function public.set_officer_metadata() from public, anon, authenticated;
 revoke all on function public.log_officer_change() from public, anon, authenticated;
 revoke all on function public.apply_officer_adjustment() from public, anon, authenticated;
+revoke all on function public.complete_portal_invite(text, uuid, text, text, text, text) from public, anon, authenticated;
+grant execute on function public.complete_portal_invite(text, uuid, text, text, text, text) to service_role;
+revoke all on function public.register_portal_login_failure(text) from public, anon, authenticated;
+grant execute on function public.register_portal_login_failure(text) to service_role;
+revoke all on function public.clear_portal_login_failures(text) from public, anon, authenticated;
+grant execute on function public.clear_portal_login_failures(text) to service_role;
+revoke all on function public.revoke_portal_sessions(uuid) from public, anon, authenticated;
+grant execute on function public.revoke_portal_sessions(uuid) to service_role;
 
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values ('profile-avatars', 'profile-avatars', false, 3145728, array['image/jpeg','image/png','image/webp'])

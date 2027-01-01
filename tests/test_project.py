@@ -66,15 +66,19 @@ class WebsiteProjectTests(unittest.TestCase):
         self.assertIn('id="site-pause-form"', app)
         self.assertIn("set_website_pause", app)
         self.assertIn("renderPauseBlocked", app)
-        self.assertIn('const { error } = await state.supabase.auth.resend({', app)
-        self.assertIn('type: "signup"', app)
-        self.assertIn("emailInput.reportValidity()", app)
-        self.assertIn('emailRedirectTo: EMAIL_REDIRECT_TO', app)
-        self.assertIn('id="resend-message"', app)
-        self.assertIn("Supabase rejected the resend (HTTP ${status})", app)
-        self.assertIn("await describeInviteFunctionError(error, email)", app)
-        self.assertIn("If this account already exists, use Verify invite", app)
-        self.assertIn('verifyOtp({ email, token, type: "signup" })', app)
+        self.assertIn('name="username"', app)
+        self.assertIn('name="invite_code"', app)
+        self.assertIn('invokePortalAuth({\n      action: "login"', app)
+        self.assertIn('invokePortalAuth({\n      action: "redeem_invite"', app)
+        self.assertIn('data-action="account-reset"', app)
+        self.assertIn('data-action="account-signout"', app)
+        self.assertIn('data-action="account-disable"', app)
+        self.assertIn("handlePasswordChange", app)
+        self.assertIn("Password reset required", app)
+        self.assertNotIn("verifyOtp", app)
+        self.assertNotIn("signInWithOtp", app)
+        self.assertNotIn("auth.resend", app)
+        self.assertNotIn("state.user?.email", app)
         self.assertIn("Officer is below 85%", app)
         self.assertIn("rank_catalog", app)
         self.assertIn("Change Logs", app)
@@ -87,13 +91,19 @@ class WebsiteProjectTests(unittest.TestCase):
     def test_browser_never_receives_privileged_key(self):
         app = self.read("app.js")
         config = self.read("config.js")
-        invitation = self.read("supabase/functions/manage-invites/index.ts")
+        auth_function = self.read("supabase/functions/portal-auth/index.ts")
         self.assertNotIn("SERVICE_ROLE_KEY", app)
         self.assertNotIn("SERVICE_ROLE_KEY", config)
-        self.assertIn("SUPABASE_SERVICE_ROLE_KEY", invitation)
-        self.assertIn("auth.admin.createUser", invitation)
-        self.assertIn('authorization.slice("Bearer ".length)', invitation)
-        self.assertIn("auth.getUser(accessToken)", invitation)
+        self.assertNotIn("accounts.nypd-erlc.invalid", app)
+        self.assertIn("SUPABASE_SERVICE_ROLE_KEY", auth_function)
+        self.assertIn("auth.admin.createUser", auth_function)
+        self.assertIn("auth.admin.updateUserById", auth_function)
+        self.assertIn("syntheticEmail(username)", auth_function)
+        self.assertIn("x-supabase-api-version", auth_function)
+        self.assertIn('"Cache-Control": "no-store"', auth_function)
+        self.assertIn('authorization.slice("Bearer ".length)', auth_function)
+        self.assertIn("auth.getUser(accessToken)", auth_function)
+        self.assertFalse((ROOT / "supabase" / "functions" / "manage-invites" / "index.ts").exists())
 
     def test_database_enforces_roles_and_score_policy(self):
         schema = self.read("supabase/schema.sql")
@@ -106,7 +116,7 @@ class WebsiteProjectTests(unittest.TestCase):
         self.assertIn("create or replace function public.award_officer_star", schema)
         self.assertIn("revoke update (stars)", schema)
         self.assertIn("Only HR or SHR can award stars.", schema)
-        self.assertIn("grant update (display_name, avatar_path)", schema)
+        self.assertIn("grant update (display_name, avatar_path, contact_handle, discord_handle, roblox_username)", schema)
         self.assertIn("values ('profile-avatars', 'profile-avatars', false", schema)
         self.assertIn('create policy "profile_avatars_insert_own"', schema)
         self.assertIn('create policy "profiles_update_self"', schema)
@@ -125,14 +135,48 @@ class WebsiteProjectTests(unittest.TestCase):
         self.assertIn("Only the Owner or an SHR can pause or resume the website.", schema)
         self.assertIn("create or replace function public.site_access_allowed", schema)
         self.assertIn("as restrictive for all to authenticated", schema)
+        for column in (
+            "username", "contact_handle", "discord_handle", "roblox_username",
+            "must_change_password", "disabled_at", "last_active_at"
+        ):
+            self.assertIn(f"add column if not exists {column}", schema)
+        self.assertIn("profiles_username_unique", schema)
+        self.assertIn("create table if not exists public.portal_invites", schema)
+        self.assertIn("create table if not exists public.portal_login_limits", schema)
+        self.assertIn("create or replace function public.portal_auth_session_exists", schema)
+        self.assertIn("create or replace function public.revoke_portal_sessions", schema)
+        self.assertIn("delete from auth.sessions where user_id = p_user_id", schema)
 
-    def test_no_demo_officer_seed_or_real_project_credentials(self):
+    def test_portal_auth_audits_and_limits_sensitive_account_actions(self):
+        auth_function = self.read("supabase/functions/portal-auth/index.ts")
+        readme = self.read("README.md")
+        for action in (
+            "create_invite", "redeem_invite", "revoke_invite", "reset_password",
+            "force_signout", "set_disabled", "migrate_account", "change_password"
+        ):
+            self.assertIn(f'"{action}"', auth_function)
+        for audit_action in (
+            "account_invite_created", "account_invite_revoked",
+            "password_reset", "sessions_revoked", "account_disabled", "account_reactivated"
+        ):
+            self.assertIn(audit_action, auth_function)
+        self.assertIn("'account_invite_redeemed'", self.read("supabase/schema.sql"))
+        self.assertIn("register_portal_login_failure", auth_function)
+        self.assertIn("15 minutes", auth_function)
+        self.assertIn("legacyProfile.disabled_at", auth_function)
+        self.assertIn("--no-verify-jwt", readme)
+        self.assertIn("No Auth email or SMTP is used", readme)
+        self.assertIn("temporary passwords", readme.lower())
+
+    def test_no_demo_officers_or_privileged_project_credentials(self):
         config = self.read("config.js")
         schema = self.read("supabase/schema.sql").lower()
-        self.assertIn("YOUR-PROJECT.supabase.co", config)
-        self.assertIn("YOUR_SUPABASE_ANON_OR_PUBLISHABLE_KEY", config)
+        anon_key_line = next(line for line in config.splitlines() if "anonKey:" in line)
+        anon_key = anon_key_line.split('"')[1]
+        self.assertTrue(anon_key.startswith(("YOUR_", "sb_publishable_", "eyJ")))
         self.assertNotIn("insert into public.officers", schema)
         self.assertNotIn("service_role", config.lower())
+        self.assertNotIn("sb_secret_", config)
 
     def test_local_windows_path_is_not_in_public_site_files(self):
         public_files = "\n".join(self.read(path) for path in (
