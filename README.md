@@ -55,7 +55,7 @@ A responsive static website for managing an ERLC New York City police roleplay d
    ```
 
    This code is shown only by the SQL query and is stored in the database as a SHA-256 hash. Enter it with username `department.owner` on **Activate invite**, choose a password, then sign in. Do not put a reusable bootstrap code in the repository.
-5. Install/use the Supabase CLI, authenticate, and link it to your project from this website folder. Set the service-role key only as an Edge Function secret and deploy `portal-auth`:
+5. Install/use the Supabase CLI, authenticate, and link it to your project from this website folder. If you previously deployed the retired email-based function, remove it with `supabase functions delete manage-invites`; this portal no longer uses it.
 
    ```text
    supabase login

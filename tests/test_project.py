@@ -165,6 +165,7 @@ class WebsiteProjectTests(unittest.TestCase):
         self.assertIn("15 minutes", auth_function)
         self.assertIn("legacyProfile.disabled_at", auth_function)
         self.assertIn("--no-verify-jwt", readme)
+        self.assertIn("supabase functions delete manage-invites", readme)
         self.assertIn("No Auth email or SMTP is used", readme)
         self.assertIn("temporary passwords", readme.lower())
 
