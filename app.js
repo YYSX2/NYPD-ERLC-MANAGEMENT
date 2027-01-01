@@ -853,14 +853,27 @@ async function handleClick(event) {
   if (action === "dialog-close") return closeDialog();
   if (action === "backdrop" && event.target === target) return closeDialog();
   if (action === "resend-code") {
-    const email = document.getElementById("verify-email")?.value.trim();
+    const emailInput = document.getElementById("verify-email");
+    const email = emailInput?.value.trim().toLowerCase();
     if (!email) return toast("Enter the invited email address first.", "error");
-    const { error } = await state.supabase.auth.signInWithOtp({
-      email,
-      options: { shouldCreateUser: false, emailRedirectTo: EMAIL_REDIRECT_TO }
-    });
-    if (error) return reportError(error, "Could not send a new verification code.");
-    return toast("A new verification code was sent.");
+    if (!emailInput.checkValidity()) {
+      emailInput.reportValidity();
+      return;
+    }
+    const button = target;
+    button.disabled = true;
+    try {
+      const { error } = await state.supabase.auth.signInWithOtp({
+        email,
+        options: { shouldCreateUser: false, emailRedirectTo: EMAIL_REDIRECT_TO }
+      });
+      if (error) throw error;
+      toast(`A new verification code was sent to ${email}.`);
+    } catch (error) {
+      reportError(error, "Could not send a new verification code.");
+    } finally {
+      button.disabled = false;
+    }
   }
 }
 
